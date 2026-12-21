@@ -23,7 +23,7 @@ import { defaultConfig, defaultRoot, loadConfig, validateConfigText } from "../l
 import { Runtime, receipt, readBounded } from "../lib/runtime.ts";
 import { terminal } from "../lib/store.ts";
 import { jsonOutput, stringifyJson } from "../lib/validation.ts";
-import { openPopup, hidePopup, closePopup } from "../lib/rex.ts";
+import { openPopup, hidePopup, closePopup, rexSessionForBlock } from "../lib/rex.ts";
 import {
   errorMessage,
   type OutboxRecord,
@@ -368,12 +368,15 @@ export default function pirexTasks(pi: ExtensionAPI): void {
       },
     });
   }
-  const submit = (
+  const submit = async (
     kind: "shell" | "code" | "agent",
     params: TaskInput,
     ctx: ExtensionToolContext,
-  ): Record<string, unknown> => {
+  ): Promise<Record<string, unknown>> => {
+    const block = process.env.REX_BLOCK;
+    const session = block ? await rexSessionForBlock(block) : process.env.REX_SESSION;
     const rt = requireRuntime(ctx);
+    rt.context.session = session;
     rt.context.snapshot = undefined;
     if (
       kind === "agent" &&

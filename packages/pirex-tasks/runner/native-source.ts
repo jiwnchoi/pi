@@ -29,6 +29,7 @@ const task = store.required<{ owner: string; kind: TaskKind }>(
 const spec = parseSpec(row),
   source = process.env.REX_BLOCK;
 if (!source) throw new Error("Native task must run inside a Rex block");
+delete process.env.OSC7577_TOKEN;
 const admitted = store.tx(() => {
   const live = store.required<RunRecord>("SELECT * FROM runs WHERE id=?", runId);
   if (live.started || terminal.has(live.state)) return false;

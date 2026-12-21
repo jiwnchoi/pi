@@ -41,6 +41,7 @@ if (!sessionPath || !existsSync(sessionPath)) {
     "PIREX_TASK_RUN_ID",
     "PIREX_TASK_EVENTS",
     "PIREX_TASK_ANCHOR",
+    "OSC7577_TOKEN",
   ])
     delete env[key];
   let closing = false;

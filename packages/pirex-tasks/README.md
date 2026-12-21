@@ -8,7 +8,9 @@ Native codemode calls receive structured objects rather than JSON strings.
 
 - Pi / Pi-Bolt with custom tools, structured tool output and fullscreen mouse support.
 - A running local Rex server and `rex` CLI. Start the parent Pi inside Rex so
-  `REX_SESSION` and `REX_BLOCK` identify the parent session and terminal.
+  it inherits `REX_BLOCK`. Each submission resolves the block's current session
+  using `rex whoami --json`, even after moving a tab. `REX_SESSION` is a fallback
+  when no block is available. Admitted tasks stay in their original Rex session.
 - Node **22.18+** on the Rex server's PATH (runners execute TypeScript with Node's
   native type stripping). The Pi extension itself also supports the Bun host.
 - Rex control API revision 8 and `rex.data.terminal.v1` over the local Unix socket. `ws` handles the control/data transport. New tasks use Rex-owned PTYs, with no tmux or additional PTY proxy. `node-pty` is retained only for tasks admitted by previous versions.
@@ -233,15 +235,18 @@ WAL, foreign keys, short immediate transactions and a busy timeout support
 multiple parent Pi processes and runners. Logs, raw agent events and large results
 are files under `runs/<run-id>/`. Storage is private to the current OS user.
 
-Each new task runs inside a detached Rex-native source block. Its shell, Pi TUI, or workflow runs directly on that block's native terminal. A separate disposable floating viewer connects through the Rex Unix socket: `data.connect` streams the native screen/output, while control requests forward input and terminal resize. Initial VT state includes alternate screen, keyboard/mouse modes, cursor and scroll regions. While work is running, closing X kills only the viewer, never the source block; opening a running task again reconnects to the same execution without raw-log replay. Completed sources/viewers stay alive while placed in a Rex window and exit after the popup closes. Subsequent opens use saved logs or an independently tracked Pi inspection session. Parent Esc, session switch, `/reload` and Pi exit do not kill admitted tasks. Source heartbeats and native block process state reconcile execution independently of viewer existence. Existing tasks keep their older runtime until completion; no in-place task restart occurs. A transport error is not proof of execution failure; an
-uncertain launch is not automatically retried. Missing blocks are reported as
-failure, never silently rerun.
+Each new task runs inside a detached Rex-native source block. Its shell, Pi TUI, or workflow runs directly on that block's native terminal. A separate disposable floating viewer connects through the Rex Unix socket: `data.connect` streams the native screen/output, while control requests forward input and terminal resize. Initial VT state includes alternate screen, keyboard/mouse modes, cursor and scroll regions. While work is running, closing X kills only the viewer, never the source block; opening a running task again reconnects to the same execution without raw-log replay. Completed sources/viewers stay alive while placed in a Rex window and exit after the popup closes. Subsequent opens use saved logs or an independently tracked Pi inspection session. Parent Esc, session switch, `/reload` and Pi exit do not kill admitted tasks. Source heartbeats and native block process state reconcile execution independently of viewer existence. Existing tasks keep their older runtime until completion; no in-place task restart occurs. A transport error is not proof of execution failure; a
+timed-out creation is retried once with the same idempotency key if Rex reports
+support. Missing blocks are reported as failure, never silently rerun.
 
 Notifications are scoped to the **original Pi session ID**, not whichever session
 is currently visible. They are batched, leased and deduplicated against persisted
 Pi messages. Delivery uses an outbox/replay model, not an impossible cross-database
 exactly-once transaction. Returning to the original session replays undelivered
-completion notices. Forked sessions do not automatically own the original tasks.
+completion notices. Rex Program Resume can restore the parent Pi conversation
+and its task history. Task sources and disposable inspections do not register
+for Program Resume; restoring Pi does not rerun an admitted command. Forked
+sessions do not automatically own the original tasks.
 
 Only a local Rex server is supported in this version: SQLite and artifact paths
 are local. Do not point the adapter at a remote server with unrelated storage.

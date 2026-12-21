@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
@@ -27,11 +28,47 @@ export async function rex<T = unknown>(args: string[]): Promise<T> {
   });
   return (stdout.trim() ? decodeJson(stdout) : null) as T;
 }
+const rexIdentitySchema = Type.Object({
+  session_id: Type.String({ minLength: 1 }),
+  block_id: Type.String({ minLength: 1 }),
+});
+export async function rexSessionForBlock(block: string): Promise<string> {
+  const identity = await rex(["whoami", "--json"]);
+  if (!Value.Check(rexIdentitySchema, identity) || identity.block_id !== block) {
+    throw new Error("Rex could not locate this terminal. Start Pi in a current Rex terminal.");
+  }
+  return identity.session_id;
+}
 export const api = <T = unknown>(
   session: string,
   method: string,
   args: Record<string, unknown> = {},
 ): Promise<T> => rex<T>(["api", "call", "-s", session, method, stringifyJson(args)]);
+export async function createRexBlock<T>(
+  session: string,
+  method: "session.new_block" | "session.new_layer",
+  args: Record<string, unknown>,
+  key: string,
+): Promise<T> {
+  const request = { ...args, idempotency_key: key };
+  try {
+    return await api<T>(session, method, request);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
+    if (
+      !("killed" in error && error.killed === true) &&
+      !/^Error: .*\b(?:context deadline exceeded|timed out)\b/m.test(stderr)
+    ) {
+      throw error;
+    }
+    const description = await rex<{
+      input_schema?: { properties?: { idempotency_key?: { type?: string } } };
+    }>(["api", "describe", method, "--json"]).catch(() => null);
+    if (description?.input_schema?.properties?.idempotency_key?.type !== "string") throw error;
+    return api<T>(session, method, request);
+  }
+}
 interface BlockListing {
   blocks: { block_id: string; label?: string }[];
 }
@@ -223,7 +260,7 @@ async function placePopup(
     (block) => block.block_id === row.rex_block || block.label === label,
   );
   // Create the viewer directly in a floating layer: the parent's tiled layout never changes.
-  const result = await api<{ block_ids: (string | null)[] | null }>(
+  const result = await createRexBlock<{ block_ids: (string | null)[] | null }>(
     row.rex_session,
     "session.new_layer",
     {
@@ -244,6 +281,7 @@ async function placePopup(
         },
       },
     },
+    `pirex-popup:${randomUUID()}`,
   );
   const block = result.block_ids?.[0];
   if (!block) throw new Error("Rex did not return a popup block ID");

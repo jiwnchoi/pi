@@ -23,7 +23,9 @@ afterEach(async () => {
 it("refreshes model, provider and thinking from every invoking tool context, including resume and workflows", async () => {
   const root = mkdtempSync(join(tmpdir(), "pirex-extension-context-"));
   vi.stubEnv("PIREX_TASKS_HOME", root);
-  vi.stubEnv("REX_SESSION", "session:test");
+  vi.stubEnv("REX_SESSION", undefined);
+  vi.stubEnv("REX_BLOCK", "block:test");
+  const resolveSession = vi.spyOn(rex, "rexSessionForBlock").mockResolvedValue("session:test");
   vi.spyOn(Runtime.prototype, "drain").mockResolvedValue();
   vi.spyOn(Runtime.prototype, "reconcile").mockResolvedValue();
   const submit = vi.spyOn(Runtime.prototype, "submit");
@@ -68,6 +70,8 @@ it("refreshes model, provider and thinking from every invoking tool context, inc
   const first = await agent.execute("call", request, undefined, undefined, ctx);
   const rt = submit.mock.instances[0];
   if (!(rt instanceof Runtime)) throw new Error("Missing session runtime");
+  expect(rt.store.task(rt.owner, first.details.taskId).rex_session).toBe("session:test");
+  expect(resolveSession).toHaveBeenCalledWith("block:test");
   const firstSpec = parseSpec(rt.store.task(rt.owner, first.details.taskId));
   expect(firstSpec.agent).toMatchObject({
     provider: "original",
@@ -80,6 +84,7 @@ it("refreshes model, provider and thinking from every invoking tool context, inc
     model: { ...ctx.model, provider: "current", id: "current-model" },
     thinkingLevel: "max",
   } as ExtensionToolContext;
+  resolveSession.mockResolvedValue("session:moved");
   const resumed = await agent.execute(
     "resume",
     { ...request, resume: first.details.taskId },
@@ -87,6 +92,10 @@ it("refreshes model, provider and thinking from every invoking tool context, inc
     undefined,
     current,
   );
+  expect(rt.store.task(rt.owner, resumed.details.taskId).rex_session).toBe("session:moved");
+  expect(rt.store.get("SELECT rex_session FROM runs WHERE id=?", first.details.runId)).toEqual({
+    rex_session: "session:test",
+  });
   expect(parseSpec(rt.store.task(rt.owner, resumed.details.taskId)).agent).toMatchObject({
     provider: "current",
     model: "current-model",
@@ -126,10 +135,27 @@ it("refreshes model, provider and thinking from every invoking tool context, inc
     ctx,
   );
   expect(opened.details.state).toBe("opened");
+  expect(resolveSession).toHaveBeenCalledTimes(4);
   expect(openPopup).toHaveBeenCalledOnce();
   expect(openPopup.mock.calls[0][0]).toMatchObject({
     run_id: workflow.details.runId,
     state: "succeeded",
     kind: "code",
   });
+
+  await handler("session_shutdown")({}, ctx);
+  await handler("session_start")({ reason: "startup" }, ctx);
+  const status = registerTool.mock.calls.find(([tool]) => tool.name === "task_status")![0];
+  const restored = await status.execute(
+    "restored",
+    { taskId: workflow.details.taskId },
+    undefined,
+    undefined,
+    ctx,
+  );
+  expect(restored.details.tasks).toMatchObject([
+    { taskId: workflow.details.taskId, runId: workflow.details.runId, state: "succeeded" },
+  ]);
+  expect(submit).toHaveBeenCalledTimes(4);
+  expect(resolveSession).toHaveBeenCalledTimes(4);
 });

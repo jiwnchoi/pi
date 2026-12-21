@@ -14,7 +14,7 @@ import { probeController, disposeController } from "./channel.ts";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { Store, terminal } from "./store.ts";
-import { api, cleanupTerminals, closePopup } from "./rex.ts";
+import { api, cleanupTerminals, closePopup, createRexBlock } from "./rex.ts";
 import { validateCwd } from "./config.ts";
 import type {
   TaskRecord,
@@ -122,7 +122,7 @@ export class Runtime {
     if (!["shell", "code", "agent"].includes(kind)) throw new Error("Invalid task kind");
     if (!this.context.session)
       throw new Error(
-        "Rex session missing. Start Pi inside Rex (REX_SESSION), or configure its environment.",
+        "Rex session missing. Start Pi inside a Rex terminal (REX_BLOCK), or set REX_SESSION.",
       );
     if (kind === "shell" && !input.command?.trim()) throw new Error("command is required");
     if (kind === "code" && !input.code?.trim()) throw new Error("code is required");
@@ -230,7 +230,7 @@ export class Runtime {
                 this.store,
               );
             }
-            const result = await api<{ block_id: string | null }>(
+            const result = await createRexBlock<{ block_id: string | null }>(
               row.rex_session,
               "session.new_block",
               {
@@ -249,6 +249,7 @@ export class Runtime {
                   exit: { on_completion: true, quick_exit_threshold_ms: 0 },
                 },
               },
+              `pirex-source:${row.id}`,
             );
             if (!result.block_id) throw new Error("Rex returned no native execution block");
             this.store.exec("UPDATE runs SET rex_source=? WHERE id=?", result.block_id, row.id);
