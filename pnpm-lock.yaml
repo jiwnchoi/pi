@@ -215,6 +215,15 @@ importers:
         specifier: '*'
         version: 1.4.0
 
+  packages/pi-path-links:
+    dependencies:
+      '@earendil-works/pi-coding-agent':
+        specifier: '*'
+        version: 1.4.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/signature-v4@5.7.5)(ws@8.22.1)
+      '@earendil-works/pi-tui':
+        specifier: '*'
+        version: 1.4.0
+
   packages/pi-instant-steer:
     dependencies:
       '@earendil-works/pi-coding-agent':
