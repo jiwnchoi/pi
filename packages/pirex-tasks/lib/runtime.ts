@@ -327,10 +327,16 @@ export class Runtime {
       if (spec.executionMode === "rex-native") {
         if ((row.heartbeat || row.created) >= Date.now() - 15000) continue;
         try {
-          const listing = await api<{ blocks: { block_id: string; label?: string }[] }>(
-            row.rex_session,
-            "session.list_blocks",
-          );
+          let listing = blocks.get(row.rex_session) as
+            | { blocks: { block_id: string; label?: string }[] }
+            | undefined;
+          if (!listing) {
+            listing = await api<{ blocks: { block_id: string; label?: string }[] }>(
+              row.rex_session,
+              "session.list_blocks",
+            );
+            blocks.set(row.rex_session, listing);
+          }
           const source = listing.blocks.find(
             (block) => block.block_id === row.rex_source || block.label === `task-source:${row.id}`,
           );

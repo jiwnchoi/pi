@@ -44,9 +44,11 @@ export const api = <T = unknown>(
   method: string,
   args: Record<string, unknown> = {},
 ): Promise<T> => rex<T>(["api", "call", "-s", session, method, stringifyJson(args)]);
+export type OpenPlacement = "float" | "right" | "bottom" | "tab";
+
 export async function createRexBlock<T>(
   session: string,
-  method: "session.new_block" | "session.new_layer",
+  method: "session.new_block" | "session.new_layer" | "session.new_split" | "session.new_window",
   args: Record<string, unknown>,
   key: string,
 ): Promise<T> {
@@ -173,6 +175,7 @@ export async function openPopup(
   bounds: [number, number, number, number],
   store: Store,
   anchor = parseSpec(row).anchor,
+  placement: OpenPlacement = "float",
 ): Promise<void> {
   const key = store.root + ":" + row.run_id;
   const active = opening.get(key);
@@ -191,6 +194,7 @@ export async function openPopup(
     Object.assign(row, latest);
     if (terminal.has(row.state)) {
       if (
+        placement === "float" &&
         row.rex_source &&
         row.rex_block &&
         visibleTask(
@@ -208,7 +212,7 @@ export async function openPopup(
       await closePopup(row, store, false);
       row.rex_block = row.rex_inspection || null;
     }
-    await placePopup(row, bounds, store, anchor);
+    await placePopup(row, bounds, store, anchor, placement);
   })();
   opening.set(key, request);
   try {
@@ -222,8 +226,10 @@ async function placePopup(
   bounds: [number, number, number, number],
   store: Store,
   anchor: string | undefined,
+  placement: OpenPlacement = "float",
 ): Promise<void> {
-  if (!anchor) throw new Error("No parent Rex block; launch Pi inside Rex to use popups");
+  if (!anchor && placement !== "tab")
+    throw new Error("No parent Rex block; launch Pi inside Rex to use popups");
   const spec = parseSpec(row);
   if (!["detached", "rex-native"].includes(spec.executionMode || "") && !terminal.has(row.state))
     throw new Error(
@@ -237,53 +243,119 @@ async function placePopup(
       layers: { kind: string; blocks?: { block_id: string; label?: string }[] }[];
     }[];
   }>(row.rex_session, "session.view");
-  const window = view.windows.find((window) =>
-    window.layers.some((layer) => layer.blocks?.some((block) => block.block_id === anchor)),
-  );
-  if (!window) throw new Error("The parent Rex window no longer exists");
+  const window = anchor
+    ? view.windows.find((candidate) =>
+        candidate.layers.some((layer) => layer.blocks?.some((block) => block.block_id === anchor)),
+      )
+    : view.windows[0];
+  if (!window && placement !== "tab") throw new Error("The parent Rex window no longer exists");
   const inspection = terminal.has(row.state);
   const column = inspection ? "rex_inspection" : "rex_block";
   const label = `${inspection ? "task-resume" : "task"}:${row.run_id}`;
-  const placed = window.layers
-    .filter((layer) => layer.kind !== "tiled")
-    .flatMap((layer) => layer.blocks || [])
-    .find((block) => block.block_id === row.rex_block || block.label === label);
-  if (placed) {
-    row.rex_block = placed.block_id;
+  const allPlaced = view.windows.flatMap((win) =>
+    win.layers.flatMap((layer) =>
+      (layer.blocks || []).map((block) => ({
+        block,
+        windowId: win.window_id,
+        kind: layer.kind,
+      })),
+    ),
+  );
+  const existing = allPlaced.find(
+    (entry) => entry.block.block_id === row.rex_block || entry.block.label === label,
+  );
+  if (existing) {
+    row.rex_block = existing.block.block_id;
     store.exec(`UPDATE runs SET ${column}=? WHERE id=?`, row.rex_block, row.run_id);
     if (inspection) row.rex_inspection = row.rex_block;
-    await api(row.rex_session, "session.focus_block", { block_id: row.rex_block });
-    return;
+    if (placement === "right" || placement === "bottom") {
+      if (anchor && existing.block.block_id !== anchor) {
+        await api(row.rex_session, "session.move_block", {
+          block_id: existing.block.block_id,
+          anchor_block_id: anchor,
+          direction: placement === "right" ? "horizontal" : "vertical",
+          side: "after",
+          ratio: placement === "right" ? 0.55 : 0.65,
+        });
+      }
+      await api(row.rex_session, "session.focus_block", { block_id: row.rex_block });
+      return;
+    }
+    if (placement === "float") {
+      if (existing.kind === "tiled") {
+        await api(row.rex_session, "session.float_block", {
+          block_id: existing.block.block_id,
+          bounds,
+        });
+      }
+      await api(row.rex_session, "session.focus_block", { block_id: row.rex_block });
+      return;
+    }
+    if (placement === "tab" && existing.windowId !== window?.window_id) {
+      await api(row.rex_session, "session.focus_block", { block_id: row.rex_block });
+      return;
+    }
   }
   const listing = await api<BlockListing>(row.rex_session, "session.list_blocks");
   const previous = listing.blocks.filter(
     (block) => block.block_id === row.rex_block || block.label === label,
   );
-  // Create the viewer directly in a floating layer: the parent's tiled layout never changes.
-  const result = await createRexBlock<{ block_ids: (string | null)[] | null }>(
-    row.rex_session,
-    "session.new_layer",
-    {
-      window_id: window.window_id,
-      bounds,
-      focus: true,
-      layout: {
-        block: {
-          flavor: "com.superlogical.terminal.shell",
-          label,
-          options: {
-            shell: "none",
-            login: false,
-            cwd: spec.cwd,
-            command: popupCommand(row, store.root),
-            exit: { on_completion: true, quick_exit_threshold_ms: 0 },
-          },
-        },
+  const blockLayout = {
+    block: {
+      flavor: "com.superlogical.terminal.shell",
+      label,
+      options: {
+        shell: "none",
+        login: false,
+        cwd: spec.cwd,
+        command: popupCommand(row, store.root),
+        exit: { on_completion: true, quick_exit_threshold_ms: 0 },
       },
     },
-    `pirex-popup:${randomUUID()}`,
-  );
-  const block = result.block_ids?.[0];
+  };
+  let block: string | null | undefined;
+  if (placement === "right" || placement === "bottom") {
+    const result = await createRexBlock<{ block_ids: (string | null)[] | null }>(
+      row.rex_session,
+      "session.new_split",
+      {
+        anchor_id: anchor,
+        direction: placement === "right" ? "horizontal" : "vertical",
+        side: "after",
+        ratio: placement === "right" ? 0.55 : 0.65,
+        focus: true,
+        layout: blockLayout,
+      },
+      `pirex-split:${randomUUID()}`,
+    );
+    block = result.block_ids?.[0];
+  } else if (placement === "tab") {
+    const result = await createRexBlock<{ block_ids: (string | null)[] | null }>(
+      row.rex_session,
+      "session.new_window",
+      {
+        window_label: row.name.slice(0, 64),
+        focus: true,
+        layout: blockLayout,
+      },
+      `pirex-tab:${randomUUID()}`,
+    );
+    block = result.block_ids?.[0];
+  } else {
+    // Create the viewer directly in a floating layer: the parent's tiled layout never changes.
+    const result = await createRexBlock<{ block_ids: (string | null)[] | null }>(
+      row.rex_session,
+      "session.new_layer",
+      {
+        window_id: window!.window_id,
+        bounds,
+        focus: true,
+        layout: blockLayout,
+      },
+      `pirex-popup:${randomUUID()}`,
+    );
+    block = result.block_ids?.[0];
+  }
   if (!block) throw new Error("Rex did not return a popup block ID");
   row.rex_block = block;
   store.exec(`UPDATE runs SET ${column}=? WHERE id=?`, block, row.run_id);

@@ -182,6 +182,9 @@ type RowState = {
   /** Result text as of the latest render, so the card can show it or hold it behind a hint. */
   output?: string;
   isError?: boolean;
+  headlineCache?: { text: string; lang: string; rendered: string };
+  sourceCache?: { text: string; lang: string; rendered: string };
+  outputCache?: { text: string; lang: string | undefined; theme: ThemeLike; rendered: string };
 };
 
 type RenderContextLike = {
@@ -325,15 +328,36 @@ function outcomeSummary(toolName: string, text: string, isError: boolean): strin
  * Highlight result text when the call names a file with a known language. Output
  * without a language stays plain, so prose is never miscolored.
  */
-function highlightResult(text: string, args: Record<string, unknown>, theme: ThemeLike): string {
+function highlightResult(
+  text: string,
+  args: Record<string, unknown>,
+  theme: ThemeLike,
+  state: RowState,
+): string {
   const path = str(args.path) ?? str(args.file_path);
   const lang = path ? getLanguageFromPath(path) : undefined;
-  if (!lang)
-    return text
-      .split("\n")
-      .map((line) => theme.fg("toolOutput", line))
-      .join("\n");
-  return highlightCode(text, lang).join("\n");
+  const cached = state.outputCache;
+  if (cached && cached.text === text && cached.lang === lang && cached.theme === theme) {
+    return cached.rendered;
+  }
+  const rendered = lang
+    ? highlightCode(text, lang).join("\n")
+    : text
+        .split("\n")
+        .map((line) => theme.fg("toolOutput", line))
+        .join("\n");
+  state.outputCache = { text, lang, theme, rendered };
+  return rendered;
+}
+
+function highlightSourceCached(text: string, lang: string, state: RowState): string {
+  const cached = state.sourceCache;
+  if (cached && cached.text === text && cached.lang === lang) {
+    return cached.rendered;
+  }
+  const rendered = highlightCode(text, lang).join("\n");
+  state.sourceCache = { text, lang, rendered };
+  return rendered;
 }
 
 /**
@@ -347,6 +371,7 @@ function headline(
   cwd: string,
   status: RowStatus,
   theme: ThemeLike,
+  state: RowState,
 ): string {
   const dot = indicator(status, theme);
   const source =
@@ -358,8 +383,13 @@ function headline(
 
   if (!source) return `${dot} ${theme.fg("toolTitle", callLabel(toolName, args, cwd))}`;
   const lang = toolName === "bash" ? "bash" : "javascript";
-  const highlighted = highlightCode(source, lang)[0] ?? source;
-  return `${dot} ${highlighted}`;
+  const cached = state.headlineCache;
+  if (cached && cached.text === source && cached.lang === lang) {
+    return `${dot} ${cached.rendered}`;
+  }
+  const rendered = highlightCode(source, lang)[0] ?? source;
+  state.headlineCache = { text: source, lang, rendered };
+  return `${dot} ${rendered}`;
 }
 
 /**
@@ -372,8 +402,9 @@ function collapsedLine(
   summary: string | undefined,
   status: RowStatus,
   theme: ThemeLike,
+  state: RowState,
 ): string {
-  const head = headline(toolName, args, cwd, status, theme);
+  const head = headline(toolName, args, cwd, status, theme, state);
   return summary ? `${head} ${theme.fg("muted", `· ${summary}`)}` : head;
 }
 
@@ -454,13 +485,13 @@ function cardView(
   const source = sourceOf(toolName, args);
 
   const children: Component[] = [
-    new TruncatedLine(collapsedLine(toolName, args, cwd, state.summary, status, theme)),
+    new TruncatedLine(collapsedLine(toolName, args, cwd, state.summary, status, theme, state)),
   ];
 
   if (source) {
     children.push(new Text("", 0, 0));
     children.push(new Text(theme.fg("muted", source.label), 0, 0));
-    children.push(new Text(highlightCode(source.text, source.lang).join("\n"), 0, 0));
+    children.push(new Text(highlightSourceCached(source.text, source.lang, state), 0, 0));
   }
 
   // Without a source there is no second level to open: the card already is the output. A failed
@@ -469,7 +500,9 @@ function cardView(
   if (output && outputOpen) {
     children.push(new Text("", 0, 0));
     children.push(new Text(theme.fg("muted", state.isError ? "error" : "output"), 0, 0));
-    const body = state.isError ? theme.fg("error", output) : highlightResult(output, args, theme);
+    const body = state.isError
+      ? theme.fg("error", output)
+      : highlightResult(output, args, theme, state);
     children.push(new Text(body, 0, 0));
   } else if (output) {
     // One clickable line keeps a long source readable until the output is asked for.
@@ -509,7 +542,7 @@ function viewFor(
     const summary = state.summary ?? (status === "running" ? "…" : undefined);
     return {
       kind: "collapsed",
-      line: collapsedLine(toolName, args, cwd, summary, status, theme),
+      line: collapsedLine(toolName, args, cwd, summary, status, theme, state),
     };
   }
   return cardView(toolName, args, cwd, state, theme, invalidate);

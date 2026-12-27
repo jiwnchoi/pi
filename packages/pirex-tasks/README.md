@@ -234,6 +234,10 @@ SQLite is the source of truth for metadata:
 WAL, foreign keys, short immediate transactions and a busy timeout support
 multiple parent Pi processes and runners. Logs, raw agent events and large results
 are files under `runs/<run-id>/`. Storage is private to the current OS user.
+Schema initialization runs only when a migration is needed; reopening an initialized
+registry does not acquire the writer lock. Observed completion notifications are
+acknowledged once in a short batch transaction, rather than rewritten on every
+maintenance tick.
 
 Each new task runs inside a detached Rex-native source block. Its shell, Pi TUI, or workflow runs directly on that block's native terminal. A separate disposable floating viewer connects through the Rex Unix socket: `data.connect` streams the native screen/output, while control requests forward input and terminal resize. Initial VT state includes alternate screen, keyboard/mouse modes, cursor and scroll regions. While work is running, closing X kills only the viewer, never the source block; opening a running task again reconnects to the same execution without raw-log replay. Completed sources/viewers stay alive while placed in a Rex window and exit after the popup closes. Subsequent opens use saved logs or an independently tracked Pi inspection session. Parent Esc, session switch, `/reload` and Pi exit do not kill admitted tasks. Source heartbeats and native block process state reconcile execution independently of viewer existence. Existing tasks keep their older runtime until completion; no in-place task restart occurs. A transport error is not proof of execution failure; a
 timed-out creation is retried once with the same idempotency key if Rex reports
@@ -258,6 +262,8 @@ Daemonizing programs outside the task's process group are not tracked.
 Trusted project `.pi/pirex-tasks.toml` overlays global settings. Untrusted project
 config is ignored. Paths in profiles resolve relative to the declaring TOML file.
 Typos and invalid values fail with an error instead of silently changing behavior.
+`execution.max_concurrent` defaults to 512 and accepts any positive integer, with no
+fixed upper limit. Choose a value appropriate for the host's available resources.
 Existing tasks retain their configuration snapshot. Completed-run PTY release depends on visibility, not a TTL or retention-count policy. The source checks visibility after completion and releases its PTY once the popup is gone. The recovery sweep closes up to 16 hidden completed runs per maintenance tick across Pi sessions sharing the task storage, retries failed closes, and preserves visible consoles and explicitly reopened inspection sessions. Legacy `[cleanup]` fields remain accepted for stored-spec/config compatibility but no longer control terminal retention.
 
 ## Development / verification

@@ -72,6 +72,7 @@ function agentDir(): string {
 }
 
 let cached: { stamp: number; config: InputCondenseConfig } | undefined;
+let activeConfig: InputCondenseConfig = DEFAULTS;
 
 function loadConfig(): InputCondenseConfig {
   const path = join(agentDir(), "input-condense.json");
@@ -80,14 +81,19 @@ function loadConfig(): InputCondenseConfig {
     stamp = statSync(path).mtimeMs;
   } catch {
     cached = undefined;
+    activeConfig = DEFAULTS;
     return DEFAULTS;
   }
-  if (cached && cached.stamp === stamp) return cached.config;
+  if (cached && cached.stamp === stamp) {
+    activeConfig = cached.config;
+    return cached.config;
+  }
 
   let raw: Record<string, unknown>;
   try {
     raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
   } catch {
+    activeConfig = DEFAULTS;
     return DEFAULTS;
   }
   const num = (value: unknown, fallback: number) =>
@@ -100,6 +106,7 @@ function loadConfig(): InputCondenseConfig {
     minRowsToCollapse: Math.max(1, num(raw.inputMinRows, DEFAULTS.minRowsToCollapse)),
   };
   cached = { stamp, config };
+  activeConfig = config;
   return config;
 }
 
@@ -152,10 +159,15 @@ function install(): PatchState {
 
   prototype.render = function patchedRender(this: Record<PropertyKey, unknown>, width: number) {
     const rows = (state.render as (this: unknown, w: number) => string[]).call(this, width);
-    const config = loadConfig();
+    let rowState = this[STATE_KEY] as RowState | undefined;
+    if (!rowState) {
+      activeConfig = loadConfig();
+      rowState = { expanded: false };
+      this[STATE_KEY] = rowState;
+    }
+    const config = activeConfig;
     if (!config.enabled || !activeTheme) return rows;
-    const rowState = this[STATE_KEY] as RowState | undefined;
-    if (rowState?.expanded) return rows;
+    if (rowState.expanded) return rows;
     return clampRows(rows, config, activeTheme);
   };
 
@@ -178,7 +190,7 @@ function install(): PatchState {
     this: Record<PropertyKey, unknown>,
     event: TuiMouseEvent,
   ) {
-    const config = loadConfig();
+    const config = activeConfig;
     if (
       config.enabled &&
       activeTheme &&
@@ -206,13 +218,15 @@ function install(): PatchState {
   return state;
 }
 
-function refreshTheme(ctx: ExtensionContext): void {
+function refreshContext(ctx: ExtensionContext): void {
+  loadConfig();
   const theme = ctx.ui?.theme;
   if (isRecord(theme) && typeof theme.fg === "function") activeTheme = theme as Theme;
 }
 
 export default function (pi: ExtensionAPI): void {
   if (!install().installed) return;
-  pi.on("session_start", async (_event, ctx) => refreshTheme(ctx));
-  pi.on("turn_start", async (_event, ctx) => refreshTheme(ctx));
+  loadConfig();
+  pi.on("session_start", async (_event, ctx) => refreshContext(ctx));
+  pi.on("turn_start", async (_event, ctx) => refreshContext(ctx));
 }

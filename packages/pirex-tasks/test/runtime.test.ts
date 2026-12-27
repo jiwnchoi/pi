@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../lib/store.ts";
-import { defaultConfig, loadConfig } from "../lib/config.ts";
+import { defaultConfig, loadConfig, validateConfigText } from "../lib/config.ts";
 import { Runtime, readBounded, sanitize } from "../lib/runtime.ts";
 import type { AgentSettings, Config, TaskInput, TaskSpec } from "../lib/types.ts";
 import { parseSpec, stringifyJson } from "../lib/validation.ts";
@@ -150,14 +150,25 @@ describe("SQLite task registry", () => {
   });
 });
 describe("config validation and trust", () => {
+  it("defaults to 512 concurrent tasks", () => {
+    const r = root();
+    expect(loadConfig(r, false, r).execution.max_concurrent).toBe(512);
+  });
   it("starts without pre-registered agents", () => {
     const r = root();
     expect(loadConfig(r, false, r).agents.profiles).toBeUndefined();
   });
+  it.each([65, 512, 1024])("accepts a concurrency limit of %i", (limit) => {
+    const config = validateConfigText(`[execution]\nmax_concurrent = ${limit}\n`);
+    expect(config.execution.max_concurrent).toBe(limit);
+  });
+  it.each([0, -1, 1.5])("rejects an invalid concurrency limit of %i", (limit) => {
+    expect(() => validateConfigText(`[execution]\nmax_concurrent = ${limit}\n`)).toThrow();
+  });
   it("rejects typos, wrong types and disabling delegation policy", () => {
     const r = root();
     for (const content of [
-      defaultConfig.replace("max_concurrent = 4", 'max_concurrent = "4"'),
+      defaultConfig.replace("max_concurrent = 512", 'max_concurrent = "512"'),
       defaultConfig.replace("max_concurrent", "max_concurent"),
       defaultConfig.replace("require_explicit_request = true", "require_explicit_request = false"),
     ]) {
@@ -173,7 +184,7 @@ describe("config validation and trust", () => {
       join(r, ".pi", "pirex-tasks.toml"),
       '[execution]\nmax_concurrent = 2\n[agents.profiles.mine]\nsystem_prompt_file = "./prompt.md"\n',
     );
-    expect(loadConfig(r, false, global).execution.max_concurrent).toBe(4);
+    expect(loadConfig(r, false, global).execution.max_concurrent).toBe(512);
     const config = loadConfig(r, true, global);
     expect(config.execution.max_concurrent).toBe(2);
     expect(config.agents.profiles?.mine.system_prompt_file).toBe(join(r, ".pi", "prompt.md"));

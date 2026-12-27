@@ -14,7 +14,7 @@ export const defaultConfig = `version = 1
 [execution]
 shell = "/bin/zsh"
 shell_args = ["-c"]
-max_concurrent = 4
+max_concurrent = 512
 node = "node"
 
 [agent_runtime]
@@ -74,7 +74,7 @@ export const configSchema = Type.Object(
       {
         shell: nonEmpty,
         shell_args: Type.Array(Type.String()),
-        max_concurrent: Type.Integer({ minimum: 1, maximum: 64 }),
+        max_concurrent: Type.Integer({ minimum: 1 }),
         node: nonEmpty,
       },
       { additionalProperties: false },

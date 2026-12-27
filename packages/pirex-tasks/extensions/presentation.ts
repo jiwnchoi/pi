@@ -23,6 +23,40 @@ const labels: Record<string, string> = {
   starting: "starting",
 };
 export const stateLabel = (state: string): string => labels[state] || state;
+
+export function stateGlyph(state: string): string {
+  return ["starting", "running", "queued", "stop_requested", "stopping"].includes(state)
+    ? "○"
+    : "●";
+}
+
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const totalSeconds = Math.floor(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes > 0 ? `${hours}h ${remMinutes}m` : `${hours}h`;
+}
+
+export function taskMeta(row: TaskRecord, now = Date.now()): string {
+  const parts: string[] = [];
+  if (row.kind !== "shell") parts.push(row.kind);
+  if (typeof row.exit_code === "number" && row.exit_code !== 0) {
+    parts.push(`exit ${row.exit_code}`);
+  }
+  const start = row.started ?? row.created;
+  if (start > 0) {
+    const end = row.ended ?? now;
+    const elapsed = formatDuration(Math.max(0, end - start));
+    if (elapsed) parts.push(elapsed);
+  }
+  return parts.join(" · ");
+}
+
 export function dockText(
   counts: { state: TaskState; n: number }[],
   paint: (state: string, text: string) => string = (_state, text) => text,
@@ -44,6 +78,7 @@ export function dockText(
     paint("label", "Shift↓"),
   ].join(paint("label", " · "));
 }
+
 export function stateColor(state: string) {
   return ["failed", "timed_out"].includes(state)
     ? "error"
@@ -51,14 +86,16 @@ export function stateColor(state: string) {
       ? "success"
       : state === "running"
         ? "accent"
-        : ["queued", "unknown"].includes(state)
+        : ["queued", "unknown", "starting", "stopping", "stop_requested"].includes(state)
           ? "warning"
           : "dim";
 }
+
 export function coloredDock(
   counts: { state: TaskState; n: number }[],
   theme: Pick<Theme, "fg">,
-): Text {
+  onClick?: () => void,
+): Text & { handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined } {
   return Object.assign(new Text("", 0, 0), {
     render: (width: number) => [
       truncateToWidth(
@@ -66,8 +103,14 @@ export function coloredDock(
         width,
       ),
     ],
+    handleMouse: (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
+      if (!onClick || event.type !== "click" || event.button !== "left") return undefined;
+      onClick();
+      return { handled: true };
+    },
   });
 }
+
 export function resultSummary(data: Record<string, unknown>): string {
   if (Array.isArray(data.tasks)) return `${data.tasks.length} tasks`;
   if (typeof data.text === "string")
@@ -82,6 +125,7 @@ export function resultSummary(data: Record<string, unknown>): string {
   const exit = typeof data.exitCode === "number" ? ` · exit ${data.exitCode}` : "";
   return `${state}${name ? " · " + name : ""}${exit}`;
 }
+
 export function modelResult(data: Record<string, unknown>): string {
   const id = typeof data.taskId === "string" ? ` · ${data.taskId}` : "";
   if (typeof data.text === "string") return `${resultSummary(data)}${id}\n${data.text}`;
@@ -105,6 +149,7 @@ export function modelResult(data: Record<string, unknown>): string {
     );
   return resultSummary(data) + id + (typeof data.error === "string" ? `\n${data.error}` : "");
 }
+
 const summarySchema = Type.Object({
   taskId: Type.String(),
   state: Type.String(),
@@ -112,15 +157,22 @@ const summarySchema = Type.Object({
   error: Type.Optional(Type.Union([Type.String(), Type.Null()])),
 });
 const notificationSchema = Type.Object({ summaries: Type.Array(summarySchema) });
+const notificationTaskIdsSchema = Type.Object({
+  summaries: Type.Array(Type.Object({ taskId: Type.String() })),
+});
+
 export function notificationTaskIds(details: unknown): string[] {
-  const schema = Type.Object({ summaries: Type.Array(Type.Object({ taskId: Type.String() })) });
-  return Value.Check(schema, details) ? details.summaries.map((item) => item.taskId) : [];
+  return Value.Check(notificationTaskIdsSchema, details)
+    ? details.summaries.map((item) => item.taskId)
+    : [];
 }
+
 export function notificationMessage(items: { taskId: string; state: string }[]): string {
   return items
     .map((item) => `Task ${item.taskId} ${item.state}. Use task_result if you need its result.`)
     .join("\n");
 }
+
 export function notificationColor(details: unknown): ReturnType<typeof stateColor> {
   if (!Value.Check(notificationSchema, details)) return "dim";
   if (details.summaries.some((item) => ["failed", "timed_out"].includes(item.state)))
@@ -128,14 +180,17 @@ export function notificationColor(details: unknown): ReturnType<typeof stateColo
   if (details.summaries.every((item) => item.state === "succeeded")) return "success";
   return "warning";
 }
+
 export function styledNotification(details: unknown, theme: Pick<Theme, "fg">): string {
   const text = notificationText(details);
+  const color = notificationColor(details);
   const [status, ...rest] = text.split(" · ");
   return (
-    theme.fg(notificationColor(details), status) +
+    theme.fg(color, `● ${status}`) +
     (rest.length ? theme.fg("muted", " · " + rest.join(" · ")) : "")
   );
 }
+
 export function notificationText(details: unknown): string {
   if (!Value.Check(notificationSchema, details)) return "Task completed";
   if (details.summaries.length === 1) {
@@ -144,13 +199,29 @@ export function notificationText(details: unknown): string {
   }
   return `${details.summaries.length} tasks completed`;
 }
+
+export type PickerAction =
+  | "kill"
+  | "clear"
+  | "clear_all"
+  | "open_float"
+  | "open_right"
+  | "open_bottom"
+  | "open_tab";
+
+export type TaskPickerComponent = Container & {
+  handleInput(data: string): void;
+  getSelectedId(): string | undefined;
+};
+
 export function taskPicker(
   rows: TaskRecord[],
   theme: Pick<Theme, "fg">,
   done: (id: string | undefined) => void,
   visibleRows = 16,
-  action: (type: "kill" | "clear", id: string) => void = () => {},
-): Container & { handleInput(data: string): void } {
+  action: (type: PickerAction, id: string) => void = () => {},
+  initialSelectedId?: string,
+): TaskPickerComponent {
   const box = new Container();
   const groups = ["running", "queued", "failed", "done"] as const;
   const groupFor = (state: TaskState): (typeof groups)[number] => {
@@ -180,11 +251,22 @@ export function taskPicker(
       noMatch: (text) => theme.fg("dim", text),
     },
   );
+  if (initialSelectedId) {
+    const initialIndex = sorted.findIndex((row) => row.id === initialSelectedId);
+    if (initialIndex > 0) {
+      for (let step = 0; step < initialIndex; step++) {
+        list.handleInput("\x1b[B");
+      }
+    }
+  }
   list.onSelect = (item) => done(item.value);
   list.onCancel = () => done(undefined);
   let hitRows: (string | undefined)[] = [];
   let pressedId: string | undefined;
   return Object.assign(box, {
+    getSelectedId(): string | undefined {
+      return list.getSelectedItem()?.value;
+    },
     render(width: number): string[] {
       const innerWidth = Math.max(0, width - 2);
       const border = (text: string) => theme.fg("border", text);
@@ -207,16 +289,32 @@ export function taskPicker(
         );
       };
       const selectedId = list.getSelectedItem()?.value;
+      const now = Date.now();
       const entries: { text: string; group: string; id?: string }[] = [];
       sorted.forEach((row, index) => {
         const group = groupFor(row.state);
         if (index === 0 || group !== groupFor(sorted[index - 1].state))
           entries.push({ text: divider(group), group });
-        const lines = wrapTextWithAnsi(oneLine(row.name), Math.max(1, innerWidth - 2));
+        const cleanName = oneLine(row.name);
+        const meta = taskMeta(row, now);
+        const lines = wrapTextWithAnsi(cleanName, Math.max(1, innerWidth - 2));
         lines.forEach((line, lineIndex) => {
-          const text = `${row.id === selectedId && lineIndex === 0 ? "→ " : "  "}${line}`;
+          const prefix = row.id === selectedId && lineIndex === 0 ? "→ " : "  ";
+          const base = `${prefix}${line}`;
+          const coloredBase = row.id === selectedId ? theme.fg("accent", base) : base;
+          if (lineIndex === 0 && meta && lines.length === 1) {
+            const gap = innerWidth - visibleWidth(base) - visibleWidth(meta) - 1;
+            if (gap >= 2) {
+              entries.push({
+                text: `${coloredBase}${" ".repeat(gap)}${theme.fg("dim", meta)} `,
+                group,
+                id: row.id,
+              });
+              return;
+            }
+          }
           entries.push({
-            text: row.id === selectedId ? theme.fg("accent", text) : text,
+            text: coloredBase,
             group,
             id: row.id,
           });
@@ -250,7 +348,12 @@ export function taskPicker(
         truncateToWidth(border("╭" + "─".repeat(innerWidth) + "╮"), width, ""),
         frame(theme.fg("accent", ` Tasks · ${rows.length}`)),
         ...body.map(frame),
-        frame(theme.fg("dim", " ↑↓ select · Click/Enter open · k kill · c clear · Esc close")),
+        frame(
+          theme.fg(
+            "dim",
+            " ↑↓ · Enter/f float · v right · s bottom · t tab · k kill · c/C clear · Esc",
+          ),
+        ),
         truncateToWidth(border("╰" + "─".repeat(innerWidth) + "╯"), width, ""),
       ];
     },
@@ -276,14 +379,41 @@ export function taskPicker(
     handleInput(data: string) {
       pressedId = undefined;
       const selected = list.getSelectedItem();
-      if (selected && (matchesKey(data, "k") || matchesKey(data, "c"))) {
-        action(matchesKey(data, "k") ? "kill" : "clear", selected.value);
-        return;
+      if (selected) {
+        if (matchesKey(data, "f")) {
+          action("open_float", selected.value);
+          return;
+        }
+        if (matchesKey(data, "v")) {
+          action("open_right", selected.value);
+          return;
+        }
+        if (matchesKey(data, "s")) {
+          action("open_bottom", selected.value);
+          return;
+        }
+        if (matchesKey(data, "t")) {
+          action("open_tab", selected.value);
+          return;
+        }
+        if (matchesKey(data, "k")) {
+          action("kill", selected.value);
+          return;
+        }
+        if (data === "C") {
+          action("clear_all", selected.value);
+          return;
+        }
+        if (matchesKey(data, "c")) {
+          action("clear", selected.value);
+          return;
+        }
       }
       list.handleInput(data);
     },
   });
 }
+
 export function compactText(text: string, theme: Pick<Theme, "fg">): Text {
   const result = new Text("", 0, 0);
   return Object.assign(result, {

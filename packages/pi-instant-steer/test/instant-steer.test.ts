@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
 import { beforeEach, test, vi } from "vitest";
 import type {
   ExtensionAPI,
@@ -6,7 +7,7 @@ import type {
   MessageEndEvent,
   MessageEndEventResult,
 } from "@earendil-works/pi-coding-agent";
-import instantSteer from "../extensions/instant_steer.ts";
+import { createInstantSteer } from "../extensions/instant_steer.ts";
 
 type Handler = (event: never, ctx: ExtensionContext) => unknown;
 
@@ -21,8 +22,16 @@ function emit(name: string, event: unknown) {
   return handlers.get(name)?.(event as never, ctx);
 }
 
-function queue(text = "Change direction") {
-  emit("input", { text, source: "interactive", streamingBehavior: "steer" });
+function queue(
+  text = "Change direction",
+  images?: Array<{ type: "image"; data: string; mimeType: string }>,
+) {
+  emit("input", {
+    text,
+    ...(images ? { images } : {}),
+    source: "interactive",
+    streamingBehavior: "steer",
+  });
 }
 
 function interruptedMessage(): Extract<MessageEndEvent["message"], { role: "assistant" }> {
@@ -67,7 +76,7 @@ beforeEach(async () => {
       notify: vi.fn(),
     },
   } as unknown as ExtensionContext;
-  instantSteer({
+  createInstantSteer()({
     on: (name: string, handler: Handler) => handlers.set(name, handler),
     sendUserMessage,
     registerCommand: (_name: string, options: { handler: typeof toggle }) => {
@@ -78,8 +87,9 @@ beforeEach(async () => {
   await toggle("on", ctx);
 });
 
-test("steering interrupt suppresses the abort row and still resubmits exactly once", () => {
+test("steering interrupt suppresses the abort row and still resubmits exactly once without footer status", () => {
   queue();
+  assert.equal(vi.mocked(ctx.ui.setStatus).mock.calls.length, 0);
   draft = "Change direction\n\nFollow up\n\nMy draft";
   controller.abort();
   const message = interruptedMessage();
@@ -96,6 +106,66 @@ test("steering interrupt suppresses the abort row and still resubmits exactly on
   assert.equal(draft, "Follow up\n\nMy draft");
   emit("agent_settled", { aborted: true });
   assert.equal(sendUserMessage.mock.calls.length, 1);
+});
+
+test("preserves leading indentation in remaining editor draft", () => {
+  queue("Stop and fix");
+  draft = "Stop and fix\n\n    const indented = true;";
+  controller.abort();
+  emit("agent_settled", { aborted: true });
+  assert.deepEqual(sendUserMessage.mock.calls, [["Stop and fix"]]);
+  assert.equal(draft, "    const indented = true;");
+});
+
+test("preserves attached images when resubmitting steering input", () => {
+  const image = { type: "image" as const, data: "base64data", mimeType: "image/png" };
+  queue("Look at this", [image]);
+  draft = "Look at this\n\nMy draft";
+  controller.abort();
+  emit("agent_settled", { aborted: true });
+  assert.deepEqual(sendUserMessage.mock.calls, [
+    [
+      [
+        { type: "text", text: "Look at this" },
+        { type: "image", data: "base64data", mimeType: "image/png" },
+      ],
+    ],
+  ]);
+  assert.equal(draft, "My draft");
+});
+
+test("preserves image-only steering input", () => {
+  const image = { type: "image" as const, data: "imgonly", mimeType: "image/png" };
+  queue("", [image]);
+  draft = "My draft";
+  controller.abort();
+  emit("agent_settled", { aborted: true });
+  assert.deepEqual(sendUserMessage.mock.calls, [
+    [[{ type: "image", data: "imgonly", mimeType: "image/png" }]],
+  ]);
+  assert.equal(draft, "My draft");
+});
+
+test("restores editor text when async sendUserMessage rejects", async () => {
+  sendUserMessage.mockRejectedValueOnce(new Error("Session busy"));
+  queue("Retry this");
+  draft = "Retry this\n\nRemaining";
+  controller.abort();
+  emit("agent_settled", { aborted: true });
+  await setImmediate();
+  assert.equal(draft, "Retry this\n\nRemaining");
+  assert.ok(
+    vi.mocked(ctx.ui.notify).mock.calls.some((call) => String(call[0]).includes("Session busy")),
+  );
+});
+
+test("session_tree clears pending steers", () => {
+  queue("Old branch steer");
+  draft = "Old branch steer";
+  emit("session_tree", {});
+  controller.abort();
+  emit("agent_settled", { aborted: true });
+  assert.equal(sendUserMessage.mock.calls.length, 0);
 });
 
 test("ordinary Esc without steering keeps the abort row", () => {
@@ -161,8 +231,49 @@ test("missing or generic abort text is suppressed for steering", () => {
   controller.abort();
   const message = interruptedMessage();
   if (message.role !== "assistant") assert.fail("Expected assistant");
-  for (const errorMessage of [undefined, "Operation aborted"]) {
+  for (const errorMessage of [undefined, "Operation aborted", "The request was cancelled"]) {
     message.errorMessage = errorMessage;
     assert.ok(finish(message)?.message);
   }
+});
+
+test("aborted tool results during steering interrupt are downgraded from error", () => {
+  queue();
+  draft = "Change direction";
+  controller.abort();
+  const result = emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "call-1",
+    toolName: "bash",
+    content: [{ type: "text", text: "Command aborted" }],
+    isError: true,
+  }) as { isError?: boolean; content?: Array<{ type: string; text: string }> } | undefined;
+  assert.equal(result?.isError, false);
+  assert.equal(result?.content?.[0]?.text, "Interrupted by steering.");
+});
+
+test("real tool errors during steering interrupt stay errors", () => {
+  queue();
+  draft = "Change direction";
+  controller.abort();
+  const result = emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "call-1",
+    toolName: "bash",
+    content: [{ type: "text", text: "ENOENT: no such file or directory" }],
+    isError: true,
+  });
+  assert.equal(result, undefined);
+});
+
+test("aborted tool results without pending steering stay errors", () => {
+  controller.abort();
+  const result = emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "call-1",
+    toolName: "bash",
+    content: [{ type: "text", text: "Operation aborted" }],
+    isError: true,
+  });
+  assert.equal(result, undefined);
 });

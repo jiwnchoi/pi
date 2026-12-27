@@ -29,7 +29,7 @@ describe("task tool rows", () => {
       clicked++;
     });
     expect(call.render(80)).toEqual([]);
-    expect(result.render(80)).toEqual(["  queued · Wait"]);
+    expect(result.render(80)).toEqual(["  ○ queued · Wait"]);
     result.handleMouse?.(click);
     expect(clicked).toBe(1);
     expect(result.render(80)).toHaveLength(1);

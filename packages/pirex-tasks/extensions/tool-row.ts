@@ -5,7 +5,7 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { stateColor } from "./presentation.ts";
+import { stateColor, stateGlyph } from "./presentation.ts";
 export interface TaskRowState {
   hasResult?: boolean;
 }
@@ -27,10 +27,12 @@ export function taskRow(
     render(width: number): string[] {
       if (!visible()) return [];
       const [status, ...rest] = summary.split(" · ");
+      const color = stateColor(status);
+      const glyph = stateGlyph(status);
       return [
         truncateToWidth(
           "  " +
-            theme.fg(stateColor(status), status) +
+            theme.fg(color, `${glyph} ${status}`) +
             (rest.length ? theme.fg("muted", " · " + rest.join(" · ")) : ""),
           width,
         ),

@@ -26,12 +26,33 @@ export class Store {
   root: string;
   db: Database;
   private inTransaction = false;
+  private statements = new Map<string, Statement>();
   constructor(root: string) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     this.root = root;
     this.db = new SQLite(join(root, "tasks.sqlite"));
-    this.db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-      CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY);
+    try {
+      this.db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
+      if (this.required<{ journal_mode: string }>("PRAGMA journal_mode").journal_mode !== "wal")
+        this.db.exec("PRAGMA journal_mode=WAL");
+      if (!this.schemaCurrent())
+        this.tx(() => {
+          if (!this.schemaCurrent()) this.initialize();
+        });
+      chmodSync(join(root, "tasks.sqlite"), 0o600);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+  private schemaCurrent(): boolean {
+    return Boolean(
+      this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'") &&
+      this.get("SELECT version FROM schema_migrations WHERE version>=2 LIMIT 1"),
+    );
+  }
+  private initialize(): void {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY);
       INSERT OR IGNORE INTO schema_migrations VALUES(1);
       CREATE TABLE IF NOT EXISTS tasks(
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
@@ -101,10 +122,16 @@ export class Store {
           throw error;
       }
     }
-    chmodSync(join(root, "tasks.sqlite"), 0o600);
+    this.db.exec("INSERT OR IGNORE INTO schema_migrations VALUES(2)");
+    this.statements.clear();
   }
   stmt(sql: string): Statement {
-    return this.db.prepare(sql);
+    let cached = this.statements.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.statements.set(sql, cached);
+    }
+    return cached;
   }
   get<T = RunRecord>(sql: string, ...args: SqlValue[]): T | undefined {
     return this.stmt(sql).get(...args) as T | undefined;
@@ -273,6 +300,28 @@ export class Store {
       return true;
     });
   }
+  acknowledge(owner: string, observed: ReadonlySet<string>): number {
+    if (!observed.size) return 0;
+    const pending = this.all<{ id: string }>(
+      "SELECT id FROM notification_outbox WHERE owner=? AND delivered IS NULL",
+      owner,
+    ).filter((item) => observed.has(item.id));
+    if (!pending.length) return 0;
+    return this.tx(() => {
+      let changed = 0;
+      const delivered = Date.now();
+      for (const item of pending) {
+        const result = this.exec(
+          "UPDATE notification_outbox SET delivered=? WHERE id=? AND owner=? AND delivered IS NULL",
+          delivered,
+          item.id,
+          owner,
+        ) as { changes: number | bigint };
+        changed += Number(result.changes);
+      }
+      return changed;
+    });
+  }
   clear(owner: string, id?: string): number {
     return this.tx(() => {
       const rows = this.all<{ id: string }>(
@@ -319,6 +368,7 @@ export class Store {
     });
   }
   close() {
+    this.statements.clear();
     this.db.close();
   }
 }

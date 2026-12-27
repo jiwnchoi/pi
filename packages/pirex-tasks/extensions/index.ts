@@ -14,6 +14,7 @@ import {
   notificationTaskIds,
   oneLine,
   taskPicker,
+  type PickerAction,
 } from "./presentation.ts";
 import { Type, type Static, type TSchema } from "typebox";
 import { Value } from "typebox/value";
@@ -23,7 +24,13 @@ import { defaultConfig, defaultRoot, loadConfig, validateConfigText } from "../l
 import { Runtime, receipt, readBounded } from "../lib/runtime.ts";
 import { terminal } from "../lib/store.ts";
 import { jsonOutput, stringifyJson } from "../lib/validation.ts";
-import { openPopup, hidePopup, closePopup, rexSessionForBlock } from "../lib/rex.ts";
+import {
+  openPopup,
+  hidePopup,
+  closePopup,
+  rexSessionForBlock,
+  type OpenPlacement,
+} from "../lib/rex.ts";
 import {
   errorMessage,
   type OutboxRecord,
@@ -60,6 +67,9 @@ const receiptSchema = Type.Object({
   outputPath: Type.String(),
 });
 const objectSchema = Type.Record(Type.String(), Type.Unknown());
+const notificationIdsSchema = Type.Object({ notificationIds: Type.Array(Type.String()) });
+const taskIdSchema = Type.Object({ taskId: Type.String() });
+const optionalNameSchema = Type.Object({ name: Type.Optional(Type.String()) });
 const reply = (data: Record<string, unknown>) => ({
   content: [{ type: "text" as const, text: modelResult(data) }],
   details: data,
@@ -104,6 +114,9 @@ export default function pirexTasks(pi: ExtensionAPI): void {
   let interval: ReturnType<typeof setInterval> | undefined;
   let maintenance: Promise<void> = Promise.resolve();
   let ticking = false;
+  let lastDockKey: string | undefined;
+  let observedIndex = 0;
+  const observedIds = new Set<string>();
   const sent = new Set<string>();
   const report = (error: unknown): void => {
     current?.ui.notify(`pirex-tasks: ${errorMessage(error)}`, "error");
@@ -120,10 +133,14 @@ export default function pirexTasks(pi: ExtensionAPI): void {
     };
     return runtime;
   };
-  const open = async (ctx: ExtensionContext, id: string): Promise<void> => {
+  const open = async (
+    ctx: ExtensionContext,
+    id: string,
+    placement: OpenPlacement = "float",
+  ): Promise<void> => {
     const rt = requireRuntime(ctx);
     const row = rt.store.task(rt.owner, id);
-    await openPopup(row, rt.config.popup.bounds, rt.store, rt.context.anchor);
+    await openPopup(row, rt.config.popup.bounds, rt.store, rt.context.anchor, placement);
   };
   const draw = (ctx: ExtensionContext, rt: Runtime): void => {
     if (ctx.mode !== "tui") return;
@@ -131,28 +148,41 @@ export default function pirexTasks(pi: ExtensionAPI): void {
       "SELECT r.state,count(*) n FROM tasks t JOIN runs r ON r.id=t.current_run WHERE t.owner=? AND t.hidden=0 GROUP BY r.state",
       rt.owner,
     );
+    const key = counts.map((row) => `${row.state}:${row.n}`).join(",");
+    if (key === lastDockKey) return;
+    lastDockKey = key;
     if (!counts.length) {
       ctx.ui.setWidget("pirex-tasks", undefined);
       return;
     }
-    ctx.ui.setWidget("pirex-tasks", (_tui, theme) => coloredDock(counts, theme));
+    ctx.ui.setWidget("pirex-tasks", (_tui, theme) =>
+      coloredDock(counts, theme, () => {
+        void manager(ctx).catch(report);
+      }),
+    );
   };
   const observed = (ctx: ExtensionContext): Set<string> => {
-    const ids = new Set<string>();
-    for (const entry of ctx.sessionManager.getEntries()) {
+    const entries = ctx.sessionManager.getEntries();
+    if (entries.length < observedIndex) {
+      observedIndex = 0;
+      observedIds.clear();
+    }
+    for (; observedIndex < entries.length; observedIndex++) {
+      const entry = entries[observedIndex];
+      if (!entry) continue;
       if (
         entry.type === "custom" &&
         entry.customType === "pirex-task-notification" &&
-        Value.Check(Type.Object({ notificationIds: Type.Array(Type.String()) }), entry.data)
+        Value.Check(notificationIdsSchema, entry.data)
       ) {
-        for (const id of entry.data.notificationIds) ids.add(id);
+        for (const id of entry.data.notificationIds) observedIds.add(id);
       }
       if (
         entry.type === "custom_message" &&
         entry.customType === "pirex-task-notification" &&
-        Value.Check(Type.Object({ notificationIds: Type.Array(Type.String()) }), entry.details)
+        Value.Check(notificationIdsSchema, entry.details)
       ) {
-        for (const id of entry.details.notificationIds) ids.add(id);
+        for (const id of entry.details.notificationIds) observedIds.add(id);
       }
       if (entry.type !== "message") continue;
       const message = entry.message as unknown as {
@@ -160,9 +190,9 @@ export default function pirexTasks(pi: ExtensionAPI): void {
         details?: { notificationIds?: string[] };
       };
       if (message.customType === "pirex-task-notification")
-        for (const id of message.details?.notificationIds || []) ids.add(id);
+        for (const id of message.details?.notificationIds || []) observedIds.add(id);
     }
-    return ids;
+    return observedIds;
   };
   const tick = async (): Promise<void> => {
     if (ticking || !runtime || !current) return;
@@ -173,15 +203,17 @@ export default function pirexTasks(pi: ExtensionAPI): void {
       await rt.drain();
       await rt.reconcile();
       if (runtime !== rt || current !== ctx || rt.closed) return;
-      const seen = observed(ctx);
-      for (const id of seen)
-        rt.store.exec(
-          "UPDATE notification_outbox SET delivered=? WHERE id=? AND owner=?",
-          Date.now(),
-          id,
+      const hasPendingOutbox = Boolean(
+        rt.store.get<{ n: number }>(
+          "SELECT 1 n FROM notification_outbox WHERE owner=? AND delivered IS NULL LIMIT 1",
           rt.owner,
-        );
-      if (rt.config.notifications.enabled) {
+        ),
+      );
+      if (hasPendingOutbox) {
+        const seen = observed(ctx);
+        rt.store.acknowledge(rt.owner, seen);
+      }
+      if (hasPendingOutbox && rt.config.notifications.enabled) {
         const available = rt.store
           .all<OutboxRecord>(
             `SELECT * FROM notification_outbox WHERE owner=? AND delivered IS NULL AND (lease_until IS NULL OR lease_until<?)`,
@@ -267,6 +299,9 @@ export default function pirexTasks(pi: ExtensionAPI): void {
       cwd: ctx.cwd,
     });
     sent.clear();
+    lastDockKey = undefined;
+    observedIndex = 0;
+    observedIds.clear();
     interval = setInterval(() => {
       void tick();
     }, 750);
@@ -278,6 +313,9 @@ export default function pirexTasks(pi: ExtensionAPI): void {
     const rt = runtime;
     runtime = undefined;
     current = undefined;
+    lastDockKey = undefined;
+    observedIndex = 0;
+    observedIds.clear();
     // Rex owns admitted tasks. Shutdown only disposes this observer after in-flight I/O.
     await maintenance;
     rt?.close();
@@ -298,7 +336,7 @@ export default function pirexTasks(pi: ExtensionAPI): void {
     const validate = (input: unknown): input is Static<S> => Value.Check(schema, input);
     const openTask = (value: unknown): void => {
       if (!current) return;
-      if (!Value.Check(Type.Object({ taskId: Type.String() }), value)) {
+      if (!Value.Check(taskIdSchema, value)) {
         current.ui.notify("Task has not been admitted yet", "info");
         return;
       }
@@ -315,9 +353,7 @@ export default function pirexTasks(pi: ExtensionAPI): void {
       renderShell: "self",
       renderCall(args, theme, context) {
         const value: unknown = args;
-        const label = Value.Check(Type.Object({ name: Type.Optional(Type.String()) }), value)
-          ? value.name
-          : undefined;
+        const label = Value.Check(optionalNameSchema, value) ? value.name : undefined;
         return taskRow(
           "call",
           "starting" + (label ? " · " + oneLine(label) : ""),
@@ -501,11 +537,22 @@ export default function pirexTasks(pi: ExtensionAPI): void {
   );
   register(
     "task_open",
-    "Open a Rex popup for a live task, completed logs, or a saved Pi session; allocates a PTY only while open and returns immediately.",
-    idSchema,
+    "Open a Rex pane or popup for a live task, completed logs, or a saved Pi session; supports float (default), right split, bottom split, or new tab.",
+    Type.Object({
+      ...idProperties,
+      placement: Type.Optional(
+        Type.Union([
+          Type.Literal("float"),
+          Type.Literal("right"),
+          Type.Literal("bottom"),
+          Type.Literal("tab"),
+        ]),
+      ),
+    }),
     async (p, ctx) => {
-      await open(ctx, p.taskId);
-      return { taskId: p.taskId, state: "opened" };
+      const placement = p.placement ?? "float";
+      await open(ctx, p.taskId, placement);
+      return { taskId: p.taskId, state: "opened", placement };
     },
   );
   register(
@@ -565,17 +612,59 @@ export default function pirexTasks(pi: ExtensionAPI): void {
       ctx.ui.notify("No tasks", "info");
       return;
     }
-    const id = await ctx.ui.custom<string | undefined>(
+    let liveTimer: ReturnType<typeof setInterval> | undefined;
+    const choice = await ctx.ui.custom<{ id: string; placement: OpenPlacement } | undefined>(
       (tui, theme, _keybindings, done) => {
         const height = Math.max(7, Math.floor(tui.terminal.rows * 0.7));
-        let picker = taskPicker(rows, theme, done, height - 4, onAction);
-        function onAction(action: "kill" | "clear", taskId: string): void {
+        const finish = (selected: { id: string; placement: OpenPlacement } | undefined) => {
+          if (liveTimer) {
+            clearInterval(liveTimer);
+            liveTimer = undefined;
+          }
+          done(selected);
+        };
+        const finishDefault = (selectedId: string | undefined) =>
+          finish(selectedId ? { id: selectedId, placement: "float" } : undefined);
+        let picker = taskPicker(rows, theme, finishDefault, height - 4, onAction);
+        const rebuild = (preferredId?: string) => {
+          const latest = rt.store.list(rt.owner);
+          if (!latest.length) {
+            finish(undefined);
+            return;
+          }
+          picker = taskPicker(latest, theme, finishDefault, height - 4, onAction, preferredId);
+          tui.requestRender();
+        };
+        function onAction(action: PickerAction, taskId: string): void {
+          if (action === "open_float") {
+            finish({ id: taskId, placement: "float" });
+            return;
+          }
+          if (action === "open_right") {
+            finish({ id: taskId, placement: "right" });
+            return;
+          }
+          if (action === "open_bottom") {
+            finish({ id: taskId, placement: "bottom" });
+            return;
+          }
+          if (action === "open_tab") {
+            finish({ id: taskId, placement: "tab" });
+            return;
+          }
+          const currentSelected = picker.getSelectedId();
           try {
             if (action === "kill") {
               const result = killTasks(ctx, taskId);
               ctx.ui.notify(
                 result.requested ? "Stop requested" : "Task is already complete",
                 result.errors ? "warning" : "info",
+              );
+            } else if (action === "clear_all") {
+              const cleared = clearTasks(ctx);
+              ctx.ui.notify(
+                cleared ? `Cleared ${cleared} completed tasks` : "No completed tasks to clear",
+                "info",
               );
             } else {
               clearTasks(ctx, taskId);
@@ -584,9 +673,12 @@ export default function pirexTasks(pi: ExtensionAPI): void {
           } catch (error) {
             report(error);
           }
-          picker = taskPicker(rt.store.list(rt.owner), theme, done, height - 4, onAction);
-          tui.requestRender();
+          rebuild(currentSelected);
         }
+        liveTimer = setInterval(() => {
+          rebuild(picker.getSelectedId());
+        }, 1000);
+        liveTimer.unref();
         return {
           render: (width: number) => picker.render(width),
           invalidate: () => picker.invalidate(),
@@ -599,7 +691,8 @@ export default function pirexTasks(pi: ExtensionAPI): void {
       },
       { overlay: true, overlayOptions: { width: "90%", maxHeight: "85%", anchor: "center" } },
     );
-    if (id) await open(ctx, id);
+    if (liveTimer) clearInterval(liveTimer);
+    if (choice) await open(ctx, choice.id, choice.placement);
   };
   pi.registerCommand("task-clear", {
     description: "Clear completed tasks from the current session list",
@@ -630,10 +723,11 @@ export default function pirexTasks(pi: ExtensionAPI): void {
     handler: (ctx) => manager(ctx).catch(report),
   });
   pi.registerCommand("rex-tasks", {
-    description: "Task manager, config, reload-config, open/hide/stop/close <task-id>",
+    description:
+      "Task manager, config, reload-config, open <id> [float|right|bottom|tab], hide/stop/close <id>",
     handler: async (args, ctx) => {
       try {
-        const [action, id] = args.trim().split(/\s+/);
+        const [action, id, placementArg] = args.trim().split(/\s+/);
         const rt = requireRuntime(ctx);
         if (action === "config") {
           const path = join(root, "config.toml");
@@ -648,8 +742,13 @@ export default function pirexTasks(pi: ExtensionAPI): void {
           }
         } else if (action === "reload-config")
           rt.config = loadConfig(ctx.cwd, ctx.isProjectTrusted(), root);
-        else if (action === "open" && id) await open(ctx, id);
-        else if (action === "hide" && id) await hidePopup(rt.store.task(rt.owner, id));
+        else if (action === "open" && id) {
+          const placement: OpenPlacement =
+            placementArg === "right" || placementArg === "bottom" || placementArg === "tab"
+              ? placementArg
+              : "float";
+          await open(ctx, id, placement);
+        } else if (action === "hide" && id) await hidePopup(rt.store.task(rt.owner, id));
         else if (action === "stop" && id) rt.store.control(rt.owner, id, "stop");
         else if (action === "close" && id) {
           const row: TaskRecord = rt.store.task(rt.owner, id);

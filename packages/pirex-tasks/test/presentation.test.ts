@@ -4,7 +4,10 @@ import type { TaskRecord, TaskState } from "../lib/types.ts";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
   dockText,
+  coloredDock,
   stateColor,
+  formatDuration,
+  taskMeta,
   resultSummary,
   modelResult,
   notificationText,
@@ -313,5 +316,48 @@ describe("compact task UI", () => {
     picker.handleInput("\x1b");
     expect(selected).toBeUndefined();
     expect(picker.render(60).every((line) => visibleWidth(line) <= 60)).toBe(true);
+  });
+  it("supports Rex placement shortcuts (f/v/s/t), clear_all (C), and right-aligned task metadata", () => {
+    const now = 1_700_000_090_000;
+    const rows: TaskRecord[] = [
+      { ...task("Build", "running"), kind: "code", started: now - 15_000 },
+      { ...task("Failed job", "failed"), exit_code: 2, started: now - 75_000, ended: now - 10_000 },
+    ];
+    expect(formatDuration(15_000)).toBe("15s");
+    expect(formatDuration(65_000)).toBe("1m 5s");
+    expect(taskMeta(rows[0], now)).toBe("code · 15s");
+    expect(taskMeta(rows[1], now)).toBe("exit 2 · 1m 5s");
+
+    const actions: string[] = [];
+    const picker = taskPicker(
+      rows,
+      theme,
+      () => {},
+      10,
+      (type, id) => actions.push(`${type}:${id}`),
+      "Failed job",
+    );
+    expect(picker.getSelectedId()).toBe("Failed job");
+    picker.handleInput("v");
+    picker.handleInput("s");
+    picker.handleInput("t");
+    picker.handleInput("f");
+    picker.handleInput("C");
+    expect(actions).toEqual([
+      "open_right:Failed job",
+      "open_bottom:Failed job",
+      "open_tab:Failed job",
+      "open_float:Failed job",
+      "clear_all:Failed job",
+    ]);
+    const wide = picker.render(80).join("\n");
+    expect(wide).toContain("exit 2 · 1m 5s");
+
+    let dockClicks = 0;
+    const dock = coloredDock([{ state: "running", n: 1 }], theme, () => {
+      dockClicks++;
+    });
+    dock.handleMouse?.(mouse({ y: 0 }));
+    expect(dockClicks).toBe(1);
   });
 });
