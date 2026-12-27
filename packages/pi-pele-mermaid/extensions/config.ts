@@ -63,10 +63,19 @@ export function configPath(): string {
   return join(agentDir(), "pele-mermaid.json");
 }
 
-let cached: { stamp: number; config: PeleConfig } | undefined;
+const STAT_TTL_MS = 1000;
+let cached: { path: string; stamp: number; checkedAt: number; config: PeleConfig } | undefined;
+
+export function invalidateConfigCache(): void {
+  cached = undefined;
+}
 
 export function loadConfig(): PeleConfig {
   const path = configPath();
+  const now = Date.now();
+  if (cached && cached.path === path && now - cached.checkedAt < STAT_TTL_MS) {
+    return cached.config;
+  }
   let stamp: number;
   try {
     stamp = statSync(path).mtimeMs;
@@ -74,7 +83,10 @@ export function loadConfig(): PeleConfig {
     cached = undefined;
     return DEFAULTS;
   }
-  if (cached && cached.stamp === stamp) return cached.config;
+  if (cached && cached.path === path && cached.stamp === stamp) {
+    cached.checkedAt = now;
+    return cached.config;
+  }
 
   let raw: Record<string, unknown>;
   try {
@@ -120,7 +132,7 @@ export function loadConfig(): PeleConfig {
     maxRows: num(raw.maxRows, DEFAULTS.maxRows, 0, 400),
     maxHeightPx: num(raw.maxHeightPx, DEFAULTS.maxHeightPx, 256, 8192),
   };
-  cached = { stamp, config };
+  cached = { path, stamp, checkedAt: now, config };
   return config;
 }
 

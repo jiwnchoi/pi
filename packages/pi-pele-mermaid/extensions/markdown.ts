@@ -93,6 +93,12 @@ export function replaceFences(input: SourceTransformInput): string {
       continue;
     }
     const [, prefix = "", delimiter = "", info = ""] = opening;
+    // CommonMark forbids backticks in the info string of a backtick code fence
+    // (e.g. inline code like ```mermaid``` at the start of a paragraph).
+    if (delimiter[0] === "`" && info.includes("`")) {
+      out.push(lines[i]!);
+      continue;
+    }
     const closing = new RegExp(
       `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}${delimiter[0]}{${delimiter.length},}[ \\t]*\\r?$`,
     );
@@ -114,7 +120,12 @@ export function replaceFences(input: SourceTransformInput): string {
     const placement =
       mermaid && contentColumns >= 8 ? input.place(source, contentColumns) : undefined;
     if (placement) {
-      out.push("", `${prefix}${registerPlacement(placement, contentColumns, indentColumns)}`, "");
+      const spacer = prefix.includes(">") ? prefix.trimEnd() : "";
+      out.push(
+        spacer,
+        `${prefix}${registerPlacement(placement, contentColumns, indentColumns)}`,
+        spacer,
+      );
     } else {
       out.push(...lines.slice(i, end + 1));
     }
@@ -124,11 +135,20 @@ export function replaceFences(input: SourceTransformInput): string {
 }
 
 export function applyPlacements(lines: string[]): string[] {
+  if (state.placements.size === 0) return lines;
   const cached = state.outputs.get(lines);
   if (cached) return cached;
+  let hasMarker = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.includes("\uE000")) {
+      hasMarker = true;
+      break;
+    }
+  }
+  if (!hasMarker) return lines;
   const out: string[] = [];
   for (const line of lines) {
-    const marker = MARKER_PATTERN.exec(line)?.[0];
+    const marker = line.includes("\uE000") ? MARKER_PATTERN.exec(line)?.[0] : undefined;
     const placement = marker ? state.placements.get(marker)?.deref() : undefined;
     if (!placement) {
       out.push(line);

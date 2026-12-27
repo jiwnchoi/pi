@@ -69,10 +69,20 @@ export function clamp(value: number, min: number, max: number): number {
 }
 
 export function parseHex(value: string): [number, number, number] | undefined {
-  const match = /^#?([0-9a-f]{6})$/i.exec(value.trim());
-  if (!match) return undefined;
-  const n = Number.parseInt(match[1]!, 16);
-  return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+  const trimmed = value.trim();
+  const full = /^#?([0-9a-f]{6})$/i.exec(trimmed);
+  if (full) {
+    const n = Number.parseInt(full[1]!, 16);
+    return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+  }
+  const short = /^#?([0-9a-f]{3})$/i.exec(trimmed);
+  if (!short) return undefined;
+  const digits = short[1]!;
+  return [
+    Number.parseInt(digits[0]! + digits[0]!, 16),
+    Number.parseInt(digits[1]! + digits[1]!, 16),
+    Number.parseInt(digits[2]! + digits[2]!, 16),
+  ];
 }
 
 /** WCAG relative luminance, used to pick the light or dark palette from a background color. */
@@ -96,7 +106,7 @@ const rootAliases: Record<string, ScalarToken> = {
   _a: "surfaceAlt",
   _b: "border",
   _c: "accent",
-  n: "background",
+  _n: "background",
 };
 
 /** Public `--pele-*` tokens. */
@@ -148,15 +158,32 @@ export function applyPalette(svg: string, palette: Palette): string {
   return out;
 }
 
-/** Evaluates `color-mix(in srgb, A p%, B)` when both endpoints resolve. */
+/** Evaluates `color-mix(in srgb, A [p%], B [q%])` when both endpoints resolve. */
 function resolveColorMix(svg: string, palette: Palette): string {
   return svg.replace(
-    /color-mix\(in srgb,\s*([^,]+?)\s+([\d.]+)%\s*,\s*([^)]+?)\s*\)/gi,
-    (match, first: string, percent: string, second: string) => {
+    /color-mix\(in srgb,\s*([^,]+?)(?:\s+([\d.]+)%)?\s*,\s*([^)]+?)(?:\s+([\d.]+)%)?\s*\)/gi,
+    (
+      match,
+      first: string,
+      firstPct: string | undefined,
+      second: string,
+      secondPct: string | undefined,
+    ) => {
       const a = resolveColorToken(first.trim(), palette);
       const b = resolveColorToken(second.trim(), palette);
       if (!a || !b) return b ?? a ?? match;
-      return mixSrgb(a, b, Number(percent) / 100);
+      let ratioA = 0.5;
+      if (firstPct !== undefined && secondPct !== undefined) {
+        const p1 = Number(firstPct);
+        const p2 = Number(secondPct);
+        const total = p1 + p2;
+        ratioA = total > 0 ? p1 / total : 0.5;
+      } else if (firstPct !== undefined) {
+        ratioA = Number(firstPct) / 100;
+      } else if (secondPct !== undefined) {
+        ratioA = 1 - Number(secondPct) / 100;
+      }
+      return mixSrgb(a, b, ratioA);
     },
   );
 }
@@ -170,8 +197,10 @@ function resolveColorToken(value: string, palette: Palette): string | undefined 
   }
   const named = /^var\(--pele-([a-z0-9-]+)(?:,\s*([^)]*))?\)$/.exec(value);
   if (named) {
+    const series = /^series-([1-8])$/.exec(named[1]!);
+    if (series) return palette.series[Number(series[1]) - 1] ?? named[2]?.trim();
     const token = namedTokens[named[1]!];
-    return token ? palette[token] : named[2];
+    return token ? palette[token] : named[2]?.trim();
   }
   return undefined;
 }

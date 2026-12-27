@@ -20,13 +20,20 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, getCellDimensions } from "@earendil-works/pi-tui";
-import { configPath, ensureConfigFile, loadConfig, type PeleConfig } from "./config.ts";
+import {
+  configPath,
+  ensureConfigFile,
+  invalidateConfigCache,
+  loadConfig,
+  type PeleConfig,
+} from "./config.ts";
 import {
   encodeITerm2Block,
   encodeKittyBlock,
   kittyRasterByteLimit,
   supportsPlaceholders,
 } from "./kitty.ts";
+import { classifyWindowOrientation } from "./layout.ts";
 import type { PlacementInput } from "./markdown.ts";
 import {
   clearPlacements,
@@ -36,7 +43,14 @@ import {
 } from "./markdown.ts";
 import { DIAGRAM_GUIDELINE, DIAGRAM_SECTION } from "./prompt.ts";
 import { isColor, rasterize } from "./render.ts";
-import { linkImageLines, saveSnapshot } from "./snapshot.ts";
+import {
+  clearImageSnapshots,
+  clearSnapshotCache,
+  installSnapshotOpenPass,
+  linkImageLines,
+  registerSnapshotImage,
+  saveSnapshot,
+} from "./snapshot.ts";
 import { luminance, type Appearance } from "./theme.ts";
 
 const FONT_DIRS = [
@@ -93,14 +107,15 @@ function resolveFonts(config: PeleConfig): string[] {
     );
     return faces.length > 0 ? faces : matches;
   });
-  const result =
-    config.fontDirs.length > 0
-      ? files
-      : [
-          ...new Set(
-            selected.length > 0 ? selected : files.filter((file) => USEFUL_FONT.test(file)),
-          ),
-        ];
+  const result = [
+    ...new Set(
+      selected.length > 0
+        ? selected
+        : config.fontDirs.length > 0
+          ? files
+          : files.filter((file) => USEFUL_FONT.test(file)),
+    ),
+  ];
   fontSelectionCache.set(key, result);
   return result;
 }
@@ -154,6 +169,8 @@ function resolveBackground(config: PeleConfig, ctx: ExtensionContext | undefined
 }
 
 function clearCaches(): void {
+  invalidateConfigCache();
+  clearSnapshotCache();
   fontFileCache.clear();
   fontSelectionCache.clear();
   renderCache.clear();
@@ -172,7 +189,24 @@ const CACHE_LIMIT = 48;
  * every streaming delta, so a diagram that silently stays as source text explains itself.
  */
 const skipReasons = new Map<string, string>();
+const SKIP_REASON_LIMIT = CACHE_LIMIT * 2;
 let notifySkip: ((message: string) => void) | undefined;
+let imageIdCounter = (Math.floor(Math.random() * 0xff_fffe) + 1) | 0;
+
+function nextImageId(): number {
+  imageIdCounter = imageIdCounter >= 0xff_ffff ? 1 : imageIdCounter + 1;
+  return imageIdCounter;
+}
+
+function recordSkip(sourceHash: string, reason: string, notification: string): void {
+  if (skipReasons.has(sourceHash)) return;
+  skipReasons.set(sourceHash, reason);
+  if (skipReasons.size > SKIP_REASON_LIMIT) {
+    const oldest = skipReasons.keys().next().value;
+    if (oldest !== undefined) skipReasons.delete(oldest);
+  }
+  notifySkip?.(notification);
+}
 
 function digest(value: string): string {
   return createHash("sha1").update(value).digest("hex").slice(0, 16);
@@ -183,8 +217,8 @@ interface RenderContext {
   appearance: Appearance;
   background: string;
   maxColumns: number;
-  /** Effective row budget: the configured cap, further limited by the terminal height. */
-  maxRows: number;
+  viewportRows?: number;
+  placeholders: boolean;
 }
 
 function renderBlock(source: string, ctx: RenderContext): PlacementInput | undefined {
@@ -197,7 +231,7 @@ function renderBlock(source: string, ctx: RenderContext): PlacementInput | undef
   const key = [
     digest(source),
     protocol,
-    supportsPlaceholders(),
+    ctx.placeholders,
     maxRasterBytes ?? "",
     cells.widthPx,
     cells.heightPx,
@@ -206,7 +240,8 @@ function renderBlock(source: string, ctx: RenderContext): PlacementInput | undef
     config.padding,
     config.font,
     config.fontMono ?? "",
-    ctx.maxRows,
+    config.maxRows,
+    ctx.viewportRows ?? "",
     config.maxHeightPx,
     config.fillWidth,
     ctx.appearance,
@@ -235,23 +270,26 @@ function renderBlock(source: string, ctx: RenderContext): PlacementInput | undef
       fontFiles: resolveFonts(config),
       // Font files are supplied explicitly, so a full system scan is redundant.
       loadSystemFonts: false,
-      maxRows: ctx.maxRows,
+      maxRows: config.maxRows,
+      viewportRows: ctx.viewportRows,
+      placeholders: ctx.placeholders,
       maxHeightPx: config.maxHeightPx,
       maxRasterBytes,
       format: protocol === "kitty" ? "rgba-zlib" : "png",
     });
     if (!raster) {
-      const key = digest(source);
-      if (!skipReasons.has(key)) {
-        skipReasons.set(key, "does not fit the row budget");
-        notifySkip?.(
-          "pele-mermaid: this diagram is too tall to draw at a readable size. Raise maxRows, split it into smaller diagrams, or set fillWidth below 1.",
-        );
-      }
+      recordSkip(
+        digest(source),
+        "does not fit the row budget",
+        "pele-mermaid: this diagram is too tall to draw at a readable size. Raise maxRows, split it into smaller diagrams, or set fillWidth below 1.",
+      );
     }
     if (raster) {
-      const imageId = (Math.floor(Math.random() * 0xff_fffe) + 1) | 0;
+      const imageId = nextImageId();
       const url = saveSnapshot(raster.snapshotSvg);
+      if (protocol === "kitty") {
+        registerSnapshotImage(imageId, url, raster.columns, raster.rows);
+      }
       const encoded = new Map<number, string[]>();
       block = {
         columns: raster.columns,
@@ -281,11 +319,11 @@ function renderBlock(source: string, ctx: RenderContext): PlacementInput | undef
     // Falling back to the source code block is better than failing the whole render, but the
     // reason should be visible: a silently missing diagram reads like a broken extension.
     const message = error instanceof Error ? error.message : String(error);
-    const key = digest(source);
-    if (!skipReasons.has(key)) {
-      skipReasons.set(key, message);
-      notifySkip?.(`pele-mermaid: this diagram could not be drawn — ${message}`);
-    }
+    recordSkip(
+      digest(source),
+      message,
+      `pele-mermaid: this diagram could not be drawn — ${message}`,
+    );
     block = undefined;
   }
 
@@ -328,28 +366,16 @@ function disableBuiltinMermaid(): "changed" | "already" | "failed" {
   }
 }
 
-/**
- * The row budget in cells.
- *
- * With Unicode placeholders the drawing is ordinary text, so a tall diagram simply scrolls and
- * the configured cap is the only limit. An anchored placement is a single terminal image, which
- * cannot scroll internally: it has to fit the viewport or it gets clipped, so the budget there
- * also follows the terminal height.
- */
-function rowBudget(config: PeleConfig): number {
-  const configured = config.maxRows;
-  if (supportsPlaceholders()) return configured;
+function currentViewportRows(): number | undefined {
   const terminalRows = process.stdout.rows;
-  const viewport =
-    typeof terminalRows === "number" && terminalRows > 0 ? Math.floor(terminalRows * 0.6) : 0;
-  if (configured <= 0) return viewport;
-  return viewport > 0 ? Math.min(configured, viewport) : configured;
+  return typeof terminalRows === "number" && terminalRows > 0 ? terminalRows : undefined;
 }
 
 export default function peleMermaid(pi: ExtensionAPI): void {
   let ctx: ExtensionContext | undefined;
 
   installPlacementPass();
+  installSnapshotOpenPass();
 
   pi.on("session_start", (_event, context) => {
     ctx = context;
@@ -374,7 +400,9 @@ export default function peleMermaid(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", () => {
     ctx = undefined;
+    notifySkip = undefined;
     clearCaches();
+    clearImageSnapshots();
     clearPlacements();
   });
 
@@ -405,7 +433,8 @@ export default function peleMermaid(pi: ExtensionAPI): void {
       const appearance = resolveAppearance(config, ctx);
       const background = resolveBackground(config, ctx);
       const available = Math.max(1, Math.floor(context.availableWidth));
-      const maxRows = rowBudget(config);
+      const viewportRows = currentViewportRows();
+      const placeholders = supportsPlaceholders();
       return replaceFences({
         markdown,
         availableWidth: available,
@@ -414,7 +443,8 @@ export default function peleMermaid(pi: ExtensionAPI): void {
             config,
             appearance,
             background,
-            maxRows,
+            viewportRows,
+            placeholders,
             maxColumns:
               config.maxColumns > 0 ? Math.min(config.maxColumns, contentColumns) : contentColumns,
           }),
@@ -431,14 +461,24 @@ export default function peleMermaid(pi: ExtensionAPI): void {
       const extensionCtx = context as unknown as ExtensionContext;
       const appearance = resolveAppearance(config, extensionCtx);
       const background = resolveBackground(config, extensionCtx);
+      const cells = getCellDimensions();
+      const viewportRows = currentViewportRows();
+      const terminalCols = process.stdout.columns ?? 80;
+      const windowOrientation = classifyWindowOrientation({
+        maxColumns: terminalCols,
+        viewportRows,
+        cellWidth: cells.widthPx,
+        cellHeight: cells.heightPx,
+      });
       context.ui.notify(
         [
           `pele-mermaid: ${config.enabled ? "on" : "off"}`,
           `terminal graphics: ${getCapabilities().images ?? "none"}`,
           `mode: ${config.mode} → ${appearance}`,
+          `window: ${windowOrientation} (${terminalCols}x${viewportRows ?? "?"} cells, ${cells.widthPx}x${cells.heightPx}px)`,
           `background: ${background} (luminance ${luminance(background).toFixed(3)})`,
           `scale: ${config.scale}x · font: ${config.font}${config.fontMono ? ` / ${config.fontMono}` : ""}`,
-          `transport: ${getCapabilities().images === "kitty" ? "RGBA raw + zlib (level 1)" : "PNG"}`,
+          `transport: ${getCapabilities().images === "kitty" ? "RGBA raw + zlib (level 4)" : "PNG"}`,
           `height limits: ${config.maxRows || "unlimited"} rows / ${config.maxHeightPx}px raster`,
           ...(getCapabilities().images === "kitty" && kittyRasterByteLimit() !== undefined
             ? ["decoded raster limit: 16 MiB (Herdr)"]

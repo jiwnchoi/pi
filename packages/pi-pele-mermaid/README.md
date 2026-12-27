@@ -20,14 +20,14 @@ does in a browser.
   resolution automatically rather than failing a pixel-limit check. Herdr additionally caps decoded
   RGBA at 16 MiB, preserving the display cell box while reducing raster resolution. Its forwarding
   budget applies after decompression, so a small zlib upload alone is not enough.
-- **Fast transport.** Kitty receives raw RGBA compressed with zlib at level 1 (`f=32,o=z`),
+- **Fast transport.** Kitty receives raw RGBA compressed with zlib at level 4 (`f=32,o=z`),
   including explicit pixel dimensions. iTerm2 uses PNG because it does not support raw RGBA.
-- **Click to open.** Placeholder image cells link to a local SVG original saved in light mode
-  on an opaque white background, independently of the terminal display theme.
-  Fullscreen Pi opens it with the platform handler (`open` on macOS); regular terminals use their
-  hyperlink gesture, usually Cmd-click. Anchored-image terminals (including Herdr, Rex, Warp,
-  and iTerm2) show an `Open SVG` link below the image, keeping the reserved rows blank for
-  viewport clipping and scrolling.
+- **Click to open.** Clicking any diagram opens a local SVG original saved under `/tmp/pele-mermaid/`
+  matching the active terminal appearance and background color.
+  Fullscreen Pi opens the `.svg` directly with the platform handler (`open` on macOS); regular
+  terminals use their hyperlink gesture, usually Cmd-click. Anchored-image terminals (including
+  Herdr, Rex, Warp, and iTerm2) keep the reserved rows blank for viewport clipping and scrolling
+  and detect clicks directly over the rendered diagram area without an extra link row.
 - **Lossless.** The model context and the session file keep the original ` ```mermaid `
   block. Only the rendered rows are replaced.
 - **Cached.** Streaming deltas reuse raster and encoded lines without re-parsing Pele. Markers
@@ -87,12 +87,10 @@ consume the fences. A notification reports the change; restore the setting to un
 - `/pele-mermaid-reload` — re-read the config and clear render caches. Existing transcript
   placements remain intact; use Pi's `/reload` after changing extension source code.
 
-Click snapshots persist under `<agent-dir>/cache/pele-mermaid/` as content-addressed SVG files.
-New snapshots always use the light palette and a white background; terminal graphics keep following
-the configured appearance/theme. The same layout is reused without a second Pele render. Previously
-saved files are not rewritten; reload Pi to generate new light-mode links.
+Click snapshots are stored under `/tmp/pele-mermaid/` as content-addressed SVG files.
+Snapshots match the active terminal appearance and background color, reusing the same layout
+without a second Pele render.
 They contain diagram labels, use private file permissions, and are never uploaded externally.
-Remove that directory manually to reclaim disk space; old click links will then stop working.
 The terminal path does not encode a PNG for Kitty, including when snapshots are enabled.
 
 ## Tests

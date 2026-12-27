@@ -17,6 +17,7 @@
  * See https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders
  */
 
+import { renderImage } from "@earendil-works/pi-tui";
 import { registerKittyImageMetadata } from "@earendil-works/pi-tui/dist/terminal-image.js";
 
 const CHUNK_SIZE = 4096;
@@ -194,14 +195,24 @@ export function encodeKittyBlock(
   // Pi's layout uses this metadata to crop anchored images at scroll viewport edges
   // and reconstruct the visible tail when the anchor has scrolled off the top. r= alone
   // is not enough. Virtual placements must stay unregistered: their text grid clips itself.
+  // Register through `@earendil-works/pi-tui`'s main entry point (`renderImage`) so bundled
+  // hosts (like pi-bolt) record metadata in the active TUI's registry rather than a duplicate
+  // subpath module copy.
   if (payload) {
-    registerKittyImageMetadata({
-      imageId,
-      columns,
-      rows,
-      widthPx: payload.widthPx,
-      heightPx: payload.heightPx,
-    });
+    const registered = renderImage(
+      "",
+      { widthPx: payload.widthPx, heightPx: payload.heightPx },
+      { maxWidthCells: columns, maxHeightCells: rows, imageId },
+    );
+    if (!registered || registered.columns !== columns || registered.rows !== rows) {
+      registerKittyImageMetadata({
+        imageId,
+        columns,
+        rows,
+        widthPx: payload.widthPx,
+        heightPx: payload.heightPx,
+      });
+    }
   }
   // Anchored placement: one APC line, then the rows the TUI must keep clear for it.
   const sequence = transmit(base64, imageId, columns, rows, false, payload);

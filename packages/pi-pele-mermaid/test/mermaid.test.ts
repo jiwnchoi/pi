@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, afterEach, afterAll } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,7 +37,16 @@ import {
   supportsPlaceholders,
 } from "../extensions/kitty.ts";
 import { rasterize } from "../extensions/render.ts";
-import { saveSnapshot, linkImageLines } from "../extensions/snapshot.ts";
+import { resolveResponsiveLayout } from "../extensions/layout.ts";
+import {
+  findSnapshotUrlAt,
+  linkImageLines,
+  registerSnapshotImage,
+  resolveSnapshotFilePath,
+  saveSnapshot,
+} from "../extensions/snapshot.ts";
+import { applyPalette, paletteFor } from "../extensions/theme.ts";
+import { configPath, invalidateConfigCache, loadConfig } from "../extensions/config.ts";
 import peleMermaid from "../extensions/pele-mermaid.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -462,7 +471,7 @@ test("iTerm2 still receives PNG", () => {
   );
 });
 
-test("saved SVGs stay opaque light mode while terminal rasters follow their appearance", () => {
+test("saved SVGs follow the active appearance and opaque background under /tmp/pele-mermaid", () => {
   for (const diagram of [
     source,
     'xychart-beta\nx-axis ["1月", "2月"]\ny-axis 0 --> 10\nline [3,7]',
@@ -473,19 +482,26 @@ test("saved SVGs stay opaque light mode while terminal rasters follow their appe
     assert(light);
     assert.notEqual(dark.svg, light.svg);
     assert.notEqual(dark.base64, light.base64);
-    assert.equal(dark.snapshotSvg, light.snapshotSvg);
-    assert(dark.snapshotSvg.includes('fill="#24292f"'));
-    assert(dark.snapshotSvg.includes('<rect width="100%" height="100%" fill="#ffffff"/>'));
-    const image = new Resvg(dark.snapshotSvg, { font: { loadSystemFonts: false } }).render();
-    assert.deepEqual([...image.pixels.subarray(0, 4)], [255, 255, 255, 255]);
+    assert.notEqual(dark.snapshotSvg, light.snapshotSvg);
+    assert(dark.snapshotSvg.includes('fill="#d4d4d4"'));
+    assert(dark.snapshotSvg.includes('<rect width="100%" height="100%" fill="#181825"/>'));
+    assert(
+      dark.snapshotSvg.includes(
+        'font-family="sans-serif, -apple-system, BlinkMacSystemFont, sans-serif"',
+      ),
+    );
+    assert(light.snapshotSvg.includes('fill="#24292f"'));
+    assert(light.snapshotSvg.includes('<rect width="100%" height="100%" fill="#fff1e6"/>'));
+    const darkImage = new Resvg(dark.snapshotSvg, { font: { loadSystemFonts: false } }).render();
+    assert.deepEqual([...darkImage.pixels.subarray(0, 4)], [0x18, 0x18, 0x25, 0xff]);
     const url = saveSnapshot(dark.snapshotSvg);
     assert(url);
-    assert.equal(saveSnapshot(light.snapshotSvg), url);
+    assert(fileURLToPath(url).startsWith("/tmp/pele-mermaid/"));
     assert.equal(readFileSync(fileURLToPath(url), "utf8"), dark.snapshotSvg);
   }
 });
 
-test("click snapshots are stable file URLs and preserve anchored blank rows", () => {
+test("click snapshots are stable file URLs and support clicking anchored diagrams directly", () => {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>中文</text></svg>';
   const url = saveSnapshot(svg);
   assert(url);
@@ -494,10 +510,25 @@ test("click snapshots are stable file URLs and preserve anchored blank rows", ()
   const linked = linkImageLines(["IMAGE", "", ""], url, 0, false);
   assert.equal(linked[1], "");
   assert.equal(linked[2], "");
-  assert.equal(linked.length, 4);
-  assert.equal(linked[3], `\x1b]8;;${url}\x1b\\Open SVG\x1b]8;;\x1b\\`);
+  assert.equal(linked.length, 3);
+  assert(!linked.some((line) => line.includes("Open SVG")));
   const virtual = linkImageLines(["IMAGE", "PLACEHOLDERS"], url, 0, true);
   assert(virtual.every((line) => line.includes(url)));
+
+  registerSnapshotImage(777, url, 10, 3);
+  const screen = [
+    "header text",
+    "   \x1b_Ga=p,q=2,i=777,c=10,r=3\x1b\\",
+    "                    │",
+    "                    │",
+    "footer text",
+  ];
+  assert.equal(findSnapshotUrlAt(screen, 3, 1), url);
+  assert.equal(findSnapshotUrlAt(screen, 8, 2), url);
+  assert.equal(findSnapshotUrlAt(screen, 12, 3), url);
+  assert.equal(findSnapshotUrlAt(screen, 2, 2), undefined);
+  assert.equal(findSnapshotUrlAt(screen, 13, 2), undefined);
+  assert.equal(findSnapshotUrlAt(screen, 5, 4), undefined);
 });
 
 test("Herdr extension applies the decoded byte cap and separates terminal render caches", () => {
@@ -561,16 +592,19 @@ test("extension reload command preserves cached transcript diagrams; cell change
   });
   const first = md.render(60);
   assert(first.some((line) => line.includes("f=32,o=z")));
-  const snapshotUrl = first
+  const oscUrl = first
     .join("\n")
     .split("\x1b]8;;")
     .slice(1)
     .map((part) => part.split("\x1b\\")[0]!)
     .find((url) => url.startsWith("file:"));
+  const anchorRow = first.findIndex((line) => line.includes("\x1b_G"));
+  const anchorCol = anchorRow >= 0 ? first[anchorRow]!.indexOf("\x1b_G") : 0;
+  const snapshotUrl = oscUrl ?? findSnapshotUrlAt(first, anchorCol, anchorRow);
   assert(snapshotUrl);
   const savedSvg = readFileSync(fileURLToPath(snapshotUrl), "utf8");
-  assert(savedSvg.includes('<rect width="100%" height="100%" fill="#ffffff"/>'));
-  assert(savedSvg.includes('fill="#24292f"'));
+  assert(savedSvg.includes('<rect width="100%" height="100%" fill="#000000"/>'));
+  assert(savedSvg.includes('fill="#d4d4d4"'));
   await commands.get("pele-mermaid-reload").handler("", { ui: { notify() {} } });
   assert.deepEqual(md.render(60), first);
   md.invalidate();
@@ -581,4 +615,137 @@ test("extension reload command preserves cached transcript diagrams; cell change
   const after = md.render(60).find((line) => line.includes("\x1b_G"));
   assert(after);
   assert.notEqual(before, after);
+});
+
+test("applyPalette resolves var(--_n), 3-digit hex, and color-mix variants", () => {
+  const palette = paletteFor("#101014", "dark");
+  const svg = [
+    '<svg fill="var(--_n)" stroke="color-mix(in srgb, #fff 50%, #000 50%)">',
+    '<rect fill="color-mix(in srgb, var(--pele-series-1), var(--_bg))"/>',
+    "</svg>",
+  ].join("");
+  const resolved = applyPalette(svg, palette);
+  assert(resolved.includes('fill="#101014"'));
+  assert(resolved.includes('stroke="#808080"'));
+  assert(!resolved.includes("var("));
+  assert(!resolved.includes("color-mix("));
+  assert(!resolved.includes("transparent"));
+});
+
+test("inline backtick code at line start is not misparsed as an open fence", () => {
+  const markdown = "```mermaid``` inline example\n\n" + fence;
+  const result = replaceFences({
+    markdown,
+    availableWidth: 80,
+    place: () => placement,
+  });
+  assert(result.startsWith("```mermaid``` inline example"));
+  assert(result.includes("\uE000"));
+});
+
+test("applyPlacements returns original array reference when no markers are present", () => {
+  const plain = ["hello world", "second line"];
+  assert.equal(applyPlacements(plain), plain);
+  replaceFences({ markdown: fence, availableWidth: 80, place: () => placement });
+  assert.equal(applyPlacements(plain), plain);
+});
+
+test("loadConfig caches reads and refreshes on invalidateConfigCache", () => {
+  const path = configPath();
+  writeFileSync(path, JSON.stringify({ scale: 1 }), "utf8");
+  invalidateConfigCache();
+  assert.equal(loadConfig().scale, 1);
+  writeFileSync(path, JSON.stringify({ scale: 3 }), "utf8");
+  invalidateConfigCache();
+  assert.equal(loadConfig().scale, 3);
+});
+
+test("resolveSnapshotFilePath matches only pele-mermaid SVG snapshot URLs", () => {
+  const url = saveSnapshot('<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>');
+  assert(url);
+  assert.equal(resolveSnapshotFilePath(url), fileURLToPath(url));
+  assert.equal(resolveSnapshotFilePath("https://example.com"), undefined);
+  assert.equal(resolveSnapshotFilePath("file:///tmp/other.svg"), undefined);
+});
+
+test("responsive layout adapts to diagram and window aspect combinations", () => {
+  const base = { cellWidth: 10, cellHeight: 20, fillWidth: 0.8, maxRows: 40, placeholders: false };
+
+  // 1) Landscape chart in portrait window -> expands usable width up to 95%
+  const wideInNarrow = resolveResponsiveLayout({
+    ...base,
+    diagramWidthPx: 900,
+    diagramHeightPx: 250,
+    maxColumns: 70,
+    viewportRows: 60,
+  });
+  assert.equal(wideInNarrow.diagramOrientation, "landscape");
+  assert.equal(wideInNarrow.windowOrientation, "portrait");
+  assert(wideInNarrow.effectiveFillWidth > 0.8);
+  assert.equal(wideInNarrow.targetColumns, Math.round(70 * 0.95));
+
+  // 2) Portrait chart in landscape window -> stays compact and caps magnification
+  const tallInWide = resolveResponsiveLayout({
+    ...base,
+    diagramWidthPx: 280,
+    diagramHeightPx: 700,
+    maxColumns: 180,
+    viewportRows: 40,
+  });
+  assert.equal(tallInWide.diagramOrientation, "portrait");
+  assert.equal(tallInWide.windowOrientation, "landscape");
+  assert(tallInWide.effectiveFillWidth < 0.6);
+  assert(tallInWide.maxMagnify <= 1.6);
+
+  // 3) Portrait chart in portrait window -> gets generous anchored row budget (75%)
+  const tallInTall = resolveResponsiveLayout({
+    ...base,
+    diagramWidthPx: 280,
+    diagramHeightPx: 700,
+    maxColumns: 70,
+    viewportRows: 50,
+  });
+  assert.equal(tallInTall.diagramOrientation, "portrait");
+  assert.equal(tallInTall.windowOrientation, "portrait");
+  assert.equal(tallInTall.effectiveMaxRows, Math.floor(50 * 0.75));
+
+  // 4) Landscape chart in landscape window -> honors configured fillWidth
+  const wideInWide = resolveResponsiveLayout({
+    ...base,
+    diagramWidthPx: 900,
+    diagramHeightPx: 250,
+    maxColumns: 180,
+    viewportRows: 40,
+  });
+  assert.equal(wideInWide.diagramOrientation, "landscape");
+  assert.equal(wideInWide.windowOrientation, "landscape");
+  assert.equal(wideInWide.effectiveFillWidth, 0.8);
+  assert.equal(wideInWide.effectiveMaxRows, Math.floor(40 * 0.6));
+});
+
+test("rasterize applies ergonomic sizing across landscape and portrait windows", () => {
+  setCellDimensions({ widthPx: 10, heightPx: 20 });
+  const wideChart = 'flowchart LR\nA["Client"] --> B["Gateway"] --> C["Service"] --> D["Database"]';
+  const tallChart = "flowchart TD\nA --> B\nB --> C\nC --> D\nD --> E\nE --> F\nF --> G";
+
+  const wideInPortrait = rasterize(wideChart, {
+    ...options,
+    maxColumns: 70,
+    viewportRows: 60,
+    fillWidth: 0.8,
+    maxRows: 40,
+    placeholders: false,
+  });
+  const tallInLandscape = rasterize(tallChart, {
+    ...options,
+    maxColumns: 180,
+    viewportRows: 40,
+    fillWidth: 0.8,
+    maxRows: 40,
+    placeholders: false,
+  });
+  assert(wideInPortrait);
+  assert(tallInLandscape);
+  assert(wideInPortrait.columns > Math.round(70 * 0.8));
+  assert(tallInLandscape.columns <= Math.round(180 * 0.55));
 });
