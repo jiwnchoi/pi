@@ -288,7 +288,7 @@ function renderBlock(source: string, ctx: RenderContext): PlacementInput | undef
       const imageId = nextImageId();
       const url = saveSnapshot(raster.snapshotSvg);
       if (protocol === "kitty") {
-        registerSnapshotImage(imageId, url, raster.columns, raster.rows);
+        registerSnapshotImage(imageId, url, raster.columns, raster.rows, source);
       }
       const encoded = new Map<number, string[]>();
       block = {

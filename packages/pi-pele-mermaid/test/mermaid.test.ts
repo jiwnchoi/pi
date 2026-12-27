@@ -39,7 +39,9 @@ import {
 import { rasterize } from "../extensions/render.ts";
 import { resolveResponsiveLayout } from "../extensions/layout.ts";
 import {
+  extractSelectionWithMermaid,
   findSnapshotUrlAt,
+  isHoveringSnapshot,
   linkImageLines,
   registerSnapshotImage,
   resolveSnapshotFilePath,
@@ -529,6 +531,34 @@ test("click snapshots are stable file URLs and support clicking anchored diagram
   assert.equal(findSnapshotUrlAt(screen, 2, 2), undefined);
   assert.equal(findSnapshotUrlAt(screen, 13, 2), undefined);
   assert.equal(findSnapshotUrlAt(screen, 5, 4), undefined);
+  assert.equal(isHoveringSnapshot(screen, 8, 2), true);
+  assert.equal(isHoveringSnapshot(screen, 5, 4), false);
+
+  registerSnapshotImage(778, url, 10, 3, source);
+  const doc = [
+    "before diagram",
+    "   \x1b_Ga=T,q=2,i=778,c=10,r=3;AAAA\x1b\\",
+    "",
+    "",
+    "after diagram",
+  ];
+  assert.equal(
+    extractSelectionWithMermaid(doc, 2, 3, (row) => doc[row]!),
+    `\`\`\`mermaid\n${source}\n\`\`\``,
+  );
+  assert.equal(
+    extractSelectionWithMermaid(doc, 0, 4, (row) => doc[row]!),
+    `before diagram\n\`\`\`mermaid\n${source}\n\`\`\`\nafter diagram`,
+  );
+  assert.equal(
+    extractSelectionWithMermaid(
+      ["plain 1", "plain 2"],
+      0,
+      1,
+      (row) => ["plain 1", "plain 2"][row]!,
+    ),
+    undefined,
+  );
 });
 
 test("Herdr extension applies the decoded byte cap and separates terminal render caches", () => {
